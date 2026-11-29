@@ -279,6 +279,12 @@ final class PageScrollView: NSScrollView {
         }
     }
 
+    /// Carried over when the document is reloaded.
+    var history: (back: [ReadingPosition], forward: [ReadingPosition]) {
+        get { (backStack, forwardStack) }
+        set { (backStack, forwardStack) = newValue }
+    }
+
     var canGoBack: Bool { !backStack.isEmpty }
     var canGoForward: Bool { !forwardStack.isEmpty }
 

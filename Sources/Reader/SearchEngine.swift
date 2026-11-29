@@ -17,15 +17,15 @@ final class SearchEngine {
     /// and closing it frees everything PDFKit keeps for the visited pages.
     private static let chunkSize = 24
 
-    private let url: URL
+    private let snapshot: PDFSnapshot
     private let pageCount: Int
     private let queue = OperationQueue()
     private let textLock = NSLock()
     private var texts: [Int: String] = [:]
     private var token = Token() // Only used on the main thread.
 
-    init(url: URL, pageCount: Int) {
-        self.url = url
+    init(snapshot: PDFSnapshot, pageCount: Int) {
+        self.snapshot = snapshot
         self.pageCount = pageCount
         queue.maxConcurrentOperationCount = Self.workers
         queue.qualityOfService = .userInitiated
@@ -72,7 +72,7 @@ final class SearchEngine {
     private func hits(_ text: String, pages: Range<Int>, token: Token) -> [SearchHit] {
         var document: PDFDocument? // Not opened if the text is known and has no matches.
         func page(_ index: Int) -> PDFPage? {
-            if document == nil { document = PDFDocument(url: url) }
+            if document == nil { document = PDFDocument(url: snapshot.url) }
             return document?.page(at: index)
         }
         var result: [SearchHit] = []

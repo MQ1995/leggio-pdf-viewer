@@ -1,57 +1,72 @@
 # Leggio
 
-<img src="Assets/icon.png" width="128" alt="Icona di Leggio">
+<img src="Assets/icon.png" width="128" alt="Leggio icon">
 
-Un lettore PDF per Mac, nativo e leggero, pensato per file molto grandi (libri da centinaia di MB e oltre mille pagine).
+A small, native PDF reader for Mac, made for very large files: books of hundreds of megabytes and over a thousand pages.
 
-Niente account, abbonamenti o servizi in background. Leggio non modifica mai i PDF.
+No accounts, subscriptions or background services. Leggio never modifies your PDFs. *Leggio* is Italian for "book stand".
 
-## Funzioni
+## Features
 
-- **Viste:** pagina singola, due pagine, due pagine con copertina. Tutte con o senza scorrimento continuo.
-- **Trackpad:** pinch, scorrimento libero in ogni direzione, doppio tocco con due dita per lo zoom.
-- **Indice** nella barra laterale, con il capitolo corrente evidenziato.
-- **Ricerca** in tutto il documento, a partire dalla pagina aperta.
-- **Selezione e copia** del testo, link, indietro/avanti, stampa, schede e file recenti.
-- Ricorda pagina, zoom e vista di ogni PDF.
+- **Page layouts:** single page, two pages, or two pages with a cover, each with or without continuous scrolling.
+- **Trackpad:** pinch to zoom, free scrolling in every direction, and a two-finger double tap to zoom.
+- **Sidebar:** table of contents that follows the current chapter, page thumbnails, and bookmarks.
+- **Search:** covers the whole document, starting from the current page.
+- **Automatic reload:** when a PDF changes on disk, Leggio loads the new version and keeps your place.
+- **The basics:** text selection and copying, links, back and forward, printing, tabs, and recent files.
+- **Memory:** Leggio remembers the page, zoom and layout of each PDF.
 
-| Scorciatoia | Azione |
+| Shortcut | Action |
 |---|---|
-| ⌘1 / ⌘2 / ⌘3 | Pagina singola / due pagine / due pagine con copertina |
-| ⌘4 | Scorrimento continuo |
-| ⌘8 / ⌘9 | Adatta alla larghezza / alla pagina |
-| ⌘+ / ⌘- / ⌘0 | Ingrandisci / riduci / dimensioni reali |
-| ⌘F, ⌘G, ⇧⌘G | Cerca, risultato successivo, precedente |
-| ⌥⌘G | Vai alla pagina |
-| ⌘[ / ⌘] | Indietro / avanti |
-| ⌥⌘S | Mostra o nascondi l'indice |
+| ⌘1 / ⌘2 / ⌘3 | Single page / two pages / two pages with cover |
+| ⌘4 | Continuous scroll |
+| ⌘8 / ⌘9 | Fit width / fit page |
+| ⌘+ / ⌘- / ⌘0 | Zoom in / zoom out / actual size |
+| ⌘F, ⌘G, ⇧⌘G | Find, next result, previous result |
+| ⌥⌘G | Go to page |
+| ⌘[ / ⌘] | Back / forward |
+| ⌘D | Add or remove a bookmark |
+| ⌥⌘2 / ⌥⌘3 / ⌥⌘5 | Thumbnails / table of contents / bookmarks |
+| ⌥⌘S | Show or hide the sidebar |
 
-## Compilazione
+To rename a bookmark, double-click it. To delete one, select it and press Delete. Both are also in its context menu.
 
-Servono un Mac con Apple Silicon, macOS 14 o successivo e i Command Line Tools (`xcode-select --install`). Xcode non è necessario.
+## Building
+
+You need a Mac with Apple silicon, macOS 14 or later, and the Command Line Tools (`xcode-select --install`). Xcode isn't required.
 
 ```bash
 ./build.sh
 ```
 
-L'app viene creata in `build/Leggio.app`. È firmata solo localmente e non è notarizzata da Apple.
+This creates `build/Leggio.app`. The app is only signed locally and isn't notarized by Apple.
 
-## Come funziona
+## How it works
 
-- L'interfaccia è in Swift e AppKit.
-- [PDFium](https://pdfium.googlesource.com/pdfium/) disegna le pagine, divise in riquadri, su un thread separato. Durante il pinch la GPU ingrandisce i riquadri già pronti e quelli nitidi li sostituiscono alla fine del gesto.
-- Le immagini sono `IOSurface`, condivise con la GPU per non tenerle due volte in memoria.
-- PDFKit si occupa di indice, testo, selezione e ricerca.
+- **Interface:** Swift and AppKit.
+- **Rendering:** [PDFium](https://pdfium.googlesource.com/pdfium/) draws pages as tiles on a separate thread. While you pinch, the GPU scales the tiles that are already there. Sharp ones replace them when the gesture ends.
+- **Memory use:** tiles are `IOSurface`s shared with the GPU, so they aren't stored twice.
+- **Text:** PDFKit handles the table of contents, text, selection and search. It also draws the thumbnails on a low-priority thread, because PDFium can only do one thing at a time.
+- **Reloading:** Leggio reads a temporary APFS clone of each PDF. Cloning is instant and uses no extra space until the original changes. If another program overwrites the original, the open document isn't affected. Leggio loads a new version only when the file has stopped changing, ends like a complete PDF, and opens correctly. On disks that don't support cloning, it reads the original directly, so overwriting an open file there isn't safe.
+- **Bookmarks:** these are stored in `~/Library/Application Support/Leggio/bookmarks.json`. They stay with a PDF when it's replaced by a new version, and macOS can usually find them again if it's moved. They refer to page numbers, so they can point to the wrong page if a new version adds or removes pages.
 
-## Test
+## Tests
 
 ```bash
-Tests/run.sh documento.pdf
+Tests/run.sh document.pdf
 ```
 
-I test aprono la vera finestra dell'app e provano viste, zoom, scorrimento, indice, selezione e ricerca. Serve un PDF lungo, con testo selezionabile, che contenga le parole "emoglobina" e "ipertensione".
+The tests open the app's real window. They check layouts, zooming, scrolling, the sidebar, selection, search, bookmarks and reloading. Use a long PDF with selectable text. The bookmark and reload tests use their own temporary files. The speed checks depend on your Mac and the PDF.
 
-## Icona
+To save screenshots too, add a folder that already exists:
+
+```bash
+Tests/run.sh document.pdf screenshots
+```
+
+## Icon
+
+The icon is drawn by a script. To regenerate it:
 
 ```bash
 swift Assets/icon.swift /tmp/Leggio.iconset
@@ -61,11 +76,14 @@ swift Assets/icon.swift /tmp/Leggio.iconset
 iconutil -c icns /tmp/Leggio.iconset -o Assets/Leggio.icns
 ```
 
-## Limiti
+## Limitations
 
-- I PDF protetti da password non sono supportati.
-- Non si possono aggiungere evidenziazioni o note.
+- Password-protected PDFs aren't supported.
+- You can't add highlights or notes.
+- With some scanned PDFs, highlights and selections can be slightly off. This happens when the invisible OCR text doesn't line up with the letters on the page, and it affects other readers too.
 
-## Componenti di terze parti
+## License
 
-`Vendor/pdfium` contiene la build di PDFium per Apple Silicon di [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries). Le licenze sono in `Vendor/pdfium/LICENSE` e `Vendor/pdfium/licenses`.
+Leggio is available under the [MIT License](LICENSE).
+
+`Vendor/pdfium` isn't covered by that license. It contains the Apple silicon build of PDFium from [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries), and its licenses are in `Vendor/pdfium/LICENSE` and `Vendor/pdfium/licenses`.

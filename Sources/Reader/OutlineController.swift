@@ -42,7 +42,7 @@ final class OutlineController: NSViewController, NSOutlineViewDataSource, NSOutl
 
     override func loadView() {
         guard !items.isEmpty else {
-            let label = NSTextField(wrappingLabelWithString: "Questo PDF non ha un indice.")
+            let label = NSTextField(wrappingLabelWithString: "This PDF has no table of contents.")
             label.textColor = .secondaryLabelColor
             label.alignment = .center
             label.translatesAutoresizingMaskIntoConstraints = false
@@ -75,17 +75,46 @@ final class OutlineController: NSViewController, NSOutlineViewDataSource, NSOutl
         if items.count == 1 { outlineView.expandItem(items[0]) }
     }
 
-    func showCurrent(page: Int) {
-        guard isViewLoaded, !ordered.isEmpty else { return }
+    /// The entry that `page` belongs to.
+    func item(forPage page: Int) -> Item? {
         var low = 0
         var high = ordered.count
         while low < high {
             let mid = (low + high) / 2
             if ordered[mid].page! <= page { low = mid + 1 } else { high = mid }
         }
-        guard low > 0 else { return outlineView.deselectAll(nil) }
+        return low > 0 ? ordered[low - 1] : nil
+    }
+
+    /// Open entries, as titles from the top level down. Used when the document is reloaded.
+    var expandedPaths: Set<[String]> {
+        get {
+            guard isViewLoaded, !items.isEmpty else { return [] }
+            return Set((0..<outlineView.numberOfRows).compactMap { outlineView.item(atRow: $0) as? Item }
+                .filter { outlineView.isItemExpanded($0) }.map(titlePath))
+        }
+        set {
+            guard !items.isEmpty else { return }
+            loadViewIfNeeded()
+            func expand(_ items: [Item]) {
+                for item in items where newValue.contains(titlePath(item)) {
+                    outlineView.expandItem(item)
+                    expand(item.children)
+                }
+            }
+            expand(items)
+        }
+    }
+
+    private func titlePath(_ item: Item) -> [String] {
+        (item.parent.map(titlePath) ?? []) + [item.title]
+    }
+
+    func showCurrent(page: Int) {
+        guard isViewLoaded, !ordered.isEmpty else { return }
         // If its parent is collapsed, highlight the closest visible ancestor.
-        var item: Item? = ordered[low - 1]
+        var item = item(forPage: page)
+        if item == nil { return outlineView.deselectAll(nil) }
         while let candidate = item, outlineView.row(forItem: candidate) < 0 { item = candidate.parent }
         guard let item else { return }
         let row = outlineView.row(forItem: item)
@@ -140,7 +169,7 @@ final class OutlineController: NSViewController, NSOutlineViewDataSource, NSOutl
             return cell
         }()
         cell.textField?.stringValue = item.title
-        cell.toolTip = item.page.map { "\(item.title) (pag. \($0 + 1))" } ?? item.title
+        cell.toolTip = item.page.map { "\(item.title) (page \($0 + 1))" } ?? item.title
         return cell
     }
 }

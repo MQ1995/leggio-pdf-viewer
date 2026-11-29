@@ -56,14 +56,16 @@ final class PDFiumRasterizer: PageRasterizer {
     private static let initialize: Void = FPDF_InitLibrary()
     private static let maxOpenPages = 6
 
+    private let snapshot: PDFSnapshot
     private let document: FPDF_DOCUMENT
     private var openPages: [(index: Int, page: FPDF_PAGE)] = []
 
-    init?(url: URL) {
+    init?(snapshot: PDFSnapshot) {
         Self.lock.lock()
         defer { Self.lock.unlock() }
         _ = Self.initialize
-        guard let document = FPDF_LoadDocument(url.path, nil) else { return nil }
+        guard let document = FPDF_LoadDocument(snapshot.url.path, nil) else { return nil }
+        self.snapshot = snapshot
         self.document = document
     }
 
@@ -102,13 +104,22 @@ final class PDFiumRasterizer: PageRasterizer {
     }
 }
 
-/// Fallback for files PDFium can't open.
+/// Draws the thumbnails, and whole files that PDFium can't open.
 final class PDFKitRasterizer: PageRasterizer {
-    private let document: PDFDocument?
+    /// PDFKit holds on to what it loads for each page. Reopening the file now and then frees it.
+    private static let rendersPerDocument = 40
+    private let snapshot: PDFSnapshot
+    private var document: PDFDocument?
+    private var renders = 0
 
-    init(url: URL) { document = PDFDocument(url: url) }
+    init(snapshot: PDFSnapshot) { self.snapshot = snapshot }
 
     func render(_ key: RenderKey) -> PageImage? {
+        if document == nil || renders >= Self.rendersPerDocument {
+            document = PDFDocument(url: snapshot.url)
+            renders = 0
+        }
+        renders += 1
         guard let page = document?.page(at: key.page), let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         return makeImage(key) { data, bytesPerRow in
             guard let context = CGContext(
@@ -144,11 +155,11 @@ final class RenderQueue {
         set { state.deliver = newValue }
     }
 
-    init(workers: Int, makeRasterizer: @escaping () -> PageRasterizer) {
+    init(workers: Int, qualityOfService: QualityOfService = .userInitiated, makeRasterizer: @escaping () -> PageRasterizer) {
         for index in 0..<workers {
             let thread = Thread { [state] in Self.work(state, makeRasterizer()) }
             thread.name = "Render \(index)"
-            thread.qualityOfService = .userInitiated
+            thread.qualityOfService = qualityOfService
             thread.stackSize = 8 << 20
             thread.start()
         }

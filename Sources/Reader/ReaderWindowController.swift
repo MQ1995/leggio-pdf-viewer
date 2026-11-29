@@ -1,32 +1,53 @@
 import PDFKit
 
 final class ReaderWindowController: NSWindowController, NSWindowDelegate {
-    private let pdf: PDFDocument
-    private let fileURL: URL
-    let pages: PageScrollView
-    let outline: OutlineController
-    private let search: SearchEngine
+    /// Everything that depends on the document, replaced as a whole when the file changes.
+    private struct Parts {
+        let pages: PageScrollView
+        let outline: OutlineController
+        let thumbnails: ThumbnailController
+        let search: SearchEngine
+
+        init(_ content: LoadedPDF, state: ViewState) {
+            let snapshot = content.snapshot
+            let queue = RenderQueue(workers: 1) {
+                if let pdfium = PDFiumRasterizer(snapshot: snapshot) { return pdfium }
+                return PDFKitRasterizer(snapshot: snapshot)
+            }
+            pages = PageScrollView(document: content.document, pageSizes: content.pageSizes, queue: queue, state: state)
+            outline = OutlineController(document: content.document)
+            thumbnails = ThumbnailController(snapshot: snapshot, pageSizes: content.pageSizes)
+            search = SearchEngine(snapshot: snapshot, pageCount: content.document.pageCount)
+        }
+    }
+
+    private(set) var content: LoadedPDF
+    private var parts: Parts
+    var pages: PageScrollView { parts.pages }
+    var outline: OutlineController { parts.outline }
+    let sidebar: SidebarController
+    private let openedURL: URL
+    private let bookmarkStore: BookmarkStore
+    private(set) var bookmarks: [Bookmark] = []
+    private var watcher: FileWatcher?
     private let split = NSSplitViewController()
+    private let pagesContainer = NSView()
 
     private let pageField = NSTextField()
     private let pageCountLabel = NSTextField(labelWithString: "")
     let searchItem = NSSearchToolbarItem(itemIdentifier: .init("search"))
+    private let bookmarkItem = NSToolbarItem(itemIdentifier: .init("bookmark"))
     private(set) var hits: [SearchHit] = []
     private var hitIndex: Int?
     private(set) var isSearching = false
     private var query = ""
 
-    init(pdf: PDFDocument, url: URL) {
-        self.pdf = pdf
-        fileURL = url
-        let sizes = (0..<pdf.pageCount).map { pdf.page(at: $0)?.displaySize ?? CGSize(width: 595, height: 842) }
-        let renderQueue = RenderQueue(workers: 1) {
-            if let pdfium = PDFiumRasterizer(url: url) { return pdfium }
-            return PDFKitRasterizer(url: url)
-        }
-        pages = PageScrollView(document: pdf, pageSizes: sizes, queue: renderQueue, state: StateStore.load(url))
-        outline = OutlineController(document: pdf)
-        search = SearchEngine(url: url, pageCount: pdf.pageCount)
+    init(_ content: LoadedPDF, url: URL, bookmarkStore: BookmarkStore = .shared) {
+        self.content = content
+        self.bookmarkStore = bookmarkStore
+        openedURL = url
+        parts = Parts(content, state: StateStore.load(url))
+        sidebar = SidebarController(outline: parts.outline, thumbnails: parts.thumbnails)
 
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 850),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -35,25 +56,14 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
         window.tabbingMode = .preferred
         super.init(window: window)
 
-        // Pages sit below the toolbar, so fitting them doesn't have to account for it.
-        let container = NSView()
-        pages.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(pages)
-        NSLayoutConstraint.activate([
-            pages.topAnchor.constraint(equalTo: container.safeAreaLayoutGuide.topAnchor),
-            pages.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            pages.leadingAnchor.constraint(equalTo: container.safeAreaLayoutGuide.leadingAnchor),
-            pages.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-        ])
         let pagesController = NSViewController()
-        pagesController.view = container
+        pagesController.view = pagesContainer
 
-        let sidebar = NSSplitViewItem(sidebarWithViewController: outline)
-        sidebar.minimumThickness = 240
-        sidebar.preferredThicknessFraction = 0.24
-        sidebar.maximumThickness = 500
-        sidebar.isCollapsed = pdf.outlineRoot == nil
-        split.addSplitViewItem(sidebar)
+        let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebar)
+        sidebarItem.minimumThickness = 240
+        sidebarItem.preferredThicknessFraction = 0.24
+        sidebarItem.maximumThickness = 500
+        split.addSplitViewItem(sidebarItem)
         split.addSplitViewItem(NSSplitViewItem(viewController: pagesController))
         split.splitView.autosaveName = "ReaderSplit"
         window.contentViewController = split
@@ -69,20 +79,93 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
         window.toolbar = toolbar
         window.toolbarStyle = .unified
 
+        sidebar.bookmarks.onSelect = { [weak self] page in
+            guard let self else { return }
+            // The file may have been replaced by a shorter one.
+            if page < self.content.document.pageCount { pages.go(to: page) } else { NSSound.beep() }
+        }
+        sidebar.bookmarks.onDelete = { [weak self] page in
+            guard let self else { return }
+            setBookmarks(bookmarks.filter { $0.page != page })
+        }
+        sidebar.bookmarks.onRename = { [weak self] page, title in
+            guard let self else { return }
+            setBookmarks(bookmarks.map { $0.page == page ? Bookmark(page: page, title: title) : $0 })
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(saveState),
+                                               name: NSApplication.willTerminateNotification, object: nil)
+        // If they can't be read, saving fails with a message instead of replacing them.
+        bookmarks = (try? bookmarkStore.bookmarks(for: url)) ?? []
+        sidebar.bookmarks.bookmarks = bookmarks
+        install()
+        window.makeFirstResponder(pages.canvas)
+        pageChanged()
+
+        watcher = FileWatcher(
+            loaded: content.snapshot.signature,
+            locate: { [weak self] in self?.fileURL },
+            canReload: { [weak self] in
+                guard let self else { return false }
+                // Not in the middle of a pinch, a drag or a print dialog.
+                return !pages.canvas.isZooming && NSEvent.pressedMouseButtons == 0 && self.window?.attachedSheet == nil
+            },
+            onReload: { [weak self] in self?.reload($0) })
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    /// Follows the file if it's moved while open. The original location comes first, because
+    /// a program that replaces a file may start by moving the old version out of the way.
+    private var fileURL: URL {
+        if FileManager.default.fileExists(atPath: openedURL.path) { return openedURL }
+        return (document as? NSDocument)?.fileURL ?? openedURL
+    }
+
+    /// Shows the current parts and connects them.
+    private func install() {
+        // Pages sit below the toolbar, so fitting them doesn't have to account for it.
+        let pages = pages
+        pages.translatesAutoresizingMaskIntoConstraints = false
+        pagesContainer.addSubview(pages)
+        NSLayoutConstraint.activate([
+            pages.topAnchor.constraint(equalTo: pagesContainer.safeAreaLayoutGuide.topAnchor),
+            pages.bottomAnchor.constraint(equalTo: pagesContainer.bottomAnchor),
+            pages.leadingAnchor.constraint(equalTo: pagesContainer.safeAreaLayoutGuide.leadingAnchor),
+            pages.trailingAnchor.constraint(equalTo: pagesContainer.trailingAnchor),
+        ])
         pages.onPageChange = { [weak self] in self?.pageChanged() }
         pages.canvas.onLink = { [weak self] in self?.open($0) }
         outline.onSelect = { [weak self] item in
             guard let page = item.page else { return }
             self?.pages.go(to: page, point: item.point)
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(saveState),
-                                               name: NSApplication.willTerminateNotification, object: nil)
-        window.initialFirstResponder = pages.canvas
-        window.makeFirstResponder(pages.canvas)
-        pageChanged()
+        parts.thumbnails.onSelect = { [weak self] page in self?.pages.go(to: page) }
+        parts.thumbnails.isPageReady = { [weak pages] in pages?.canvas.isSharp ?? true }
+        pageCountLabel.stringValue = "of \(content.document.pageCount)"
+        window?.initialFirstResponder = pages.canvas
     }
 
-    required init?(coder: NSCoder) { fatalError("not used") }
+    /// Shows a new version of the file in the same place, keeping zoom, view, history,
+    /// open chapters and search. Bookmarks aren't affected.
+    private func reload(_ newContent: LoadedPDF) {
+        let state = pages.state
+        let history = pages.history
+        let expanded = outline.expandedPaths
+        parts.search.cancel()
+        pages.removeFromSuperview()
+
+        content = newContent
+        parts = Parts(newContent, state: state)
+        pages.history = history
+        outline.expandedPaths = expanded
+        install()
+        sidebar.replace(outline: outline, thumbnails: parts.thumbnails)
+        window?.contentView?.layoutSubtreeIfNeeded()
+        // Focus goes to the window when the view that had it is removed.
+        if window?.firstResponder === window { window?.makeFirstResponder(pages.canvas) }
+        pageChanged()
+        startSearch(reveal: false)
+    }
 
     private func setUpControls() {
         pageField.alignment = .right
@@ -91,18 +174,18 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
         pageField.action = #selector(pageEntered)
         pageField.cell?.sendsActionOnEndEditing = false
         pageField.widthAnchor.constraint(equalToConstant: 56).isActive = true
-        pageField.setAccessibilityLabel("Numero di pagina")
-        pageCountLabel.stringValue = "di \(pdf.pageCount)"
+        pageField.setAccessibilityLabel("Page number")
         pageCountLabel.textColor = .secondaryLabelColor
         searchItem.searchField.delegate = self
-        searchItem.searchField.placeholderString = "Cerca"
+        searchItem.searchField.placeholderString = "Search"
         searchItem.searchField.target = self
         searchItem.searchField.action = #selector(searchChanged)
     }
 
     func windowWillClose(_ notification: Notification) {
         saveState()
-        search.cancel()
+        watcher?.stop()
+        parts.search.cancel()
     }
 
     func windowDidResignMain(_ notification: Notification) { saveState() }
@@ -111,7 +194,8 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
 
     private func pageChanged() {
         if pageField.currentEditor() == nil { pageField.stringValue = "\(pages.currentPage + 1)" }
-        outline.showCurrent(page: pages.currentPage)
+        sidebar.showCurrent(page: pages.currentPage)
+        updateBookmarkItem()
     }
 
     private func open(_ annotation: PDFAnnotation) {
@@ -120,14 +204,14 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
             if ["http", "https", "mailto"].contains(url.scheme?.lowercased()) { NSWorkspace.shared.open(url) }
         } else if let destination = annotation.destination ?? (annotation.action as? PDFActionGoTo)?.destination,
                   let page = destination.page {
-            pages.go(to: pdf.index(for: page), point: destination.displayPoint)
+            pages.go(to: content.document.index(for: page), point: destination.displayPoint)
         }
     }
 
     // MARK: Actions
 
     @objc private func pageEntered() {
-        if let number = Int(pageField.stringValue.trimmingCharacters(in: .whitespaces)), (1...max(pdf.pageCount, 1)).contains(number) {
+        if let number = Int(pageField.stringValue.trimmingCharacters(in: .whitespaces)), (1...content.document.pageCount).contains(number) {
             pages.go(to: number - 1)
         } else {
             NSSound.beep()
@@ -144,6 +228,11 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
     @objc func toggleContinuous(_ sender: Any?) {
         pages.setView(arrangement: pages.arrangement, continuous: !pages.continuous)
     }
+    @objc func showSidebarTab(_ sender: NSMenuItem) {
+        guard let tab = SidebarController.Tab(rawValue: sender.tag) else { return }
+        split.splitViewItems[0].animator().isCollapsed = false
+        sidebar.show(tab)
+    }
     @objc func zoomIn(_ sender: Any?) { pages.zoom(by: 1.25) }
     @objc func zoomOut(_ sender: Any?) { pages.zoom(by: 0.8) }
     @objc func actualSize(_ sender: Any?) { pages.actualSize() }
@@ -154,6 +243,42 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
     @objc func goBack(_ sender: Any?) { pages.goBack() }
     @objc func goForward(_ sender: Any?) { pages.goForward() }
 
+    // MARK: Bookmarks
+
+    private var isBookmarked: Bool { bookmarks.contains { $0.page == pages.currentPage } }
+
+    @objc func toggleBookmark(_ sender: Any?) {
+        let page = pages.currentPage
+        if isBookmarked {
+            setBookmarks(bookmarks.filter { $0.page != page })
+        } else {
+            // The sidebar shows the page number under the title, so the chapter name is enough.
+            let chapter = outline.item(forPage: page)?.title ?? ""
+            let bookmark = Bookmark(page: page, title: chapter.isEmpty ? "Untitled" : chapter)
+            setBookmarks((bookmarks + [bookmark]).sorted { $0.page < $1.page })
+        }
+    }
+
+    private func setBookmarks(_ newBookmarks: [Bookmark]) {
+        do {
+            try bookmarkStore.save(newBookmarks, for: fileURL)
+            bookmarks = newBookmarks
+        } catch {
+            if let window {
+                NSAlert(error: error).beginSheetModal(for: window)
+            }
+        }
+        sidebar.bookmarks.bookmarks = bookmarks // Also undoes the edit if saving failed.
+        updateBookmarkItem()
+    }
+
+    private func updateBookmarkItem() {
+        let label = isBookmarked ? "Remove Bookmark" : "Add Bookmark"
+        bookmarkItem.image = NSImage(systemSymbolName: isBookmarked ? "bookmark.fill" : "bookmark", accessibilityDescription: label)
+        bookmarkItem.label = label
+        bookmarkItem.toolTip = label
+    }
+
     // MARK: Search
 
     @objc func focusSearch(_ sender: Any?) { searchItem.beginSearchInteraction() }
@@ -162,14 +287,18 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
         let text = searchItem.searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text != query else { return }
         query = text
-        search.cancel()
+        startSearch(reveal: true)
+    }
+
+    /// `reveal` goes to the first result. After a reload, the page should stay where it is.
+    private func startSearch(reveal: Bool) {
+        parts.search.cancel()
         hits = []
         hitIndex = nil
-        isSearching = text.count >= 2
+        isSearching = query.count >= 2
         showHits()
         guard isSearching else { return }
-        let startPage = pages.currentPage
-        search.search(text, from: startPage, onHits: { [weak self] found in
+        parts.search.search(query, from: pages.currentPage, onHits: { [weak self] found in
             guard let self, let last = found.last else { return }
             // Results before the starting page arrive last, so keep the list in page order.
             let position = hits.firstIndex { $0.page > last.page } ?? hits.count
@@ -177,8 +306,11 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
             if let index = hitIndex {
                 if position <= index { hitIndex = index + found.count }
                 showHits()
-            } else {
+            } else if reveal {
                 showHit(position) // The first batch holds the match closest to the page being read.
+            } else {
+                hitIndex = position
+                showHits()
             }
         }, onFinish: { [weak self] in
             self?.isSearching = false
@@ -197,9 +329,9 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
         if query.count < 2 {
             window?.subtitle = ""
         } else if hits.isEmpty {
-            window?.subtitle = isSearching ? "Ricerca in corso…" : "Nessun risultato"
+            window?.subtitle = isSearching ? "Searching…" : "No results"
         } else {
-            window?.subtitle = "\(hitIndex.map { "\($0 + 1) di " } ?? "")\(hits.count)\(isSearching ? "+" : "") \(hits.count == 1 ? "risultato" : "risultati")"
+            window?.subtitle = "\(hitIndex.map { "\($0 + 1) of " } ?? "")\(hits.count)\(isSearching ? "+" : "") \(hits.count == 1 ? "result" : "results")"
         }
     }
 
@@ -217,8 +349,11 @@ extension ReaderWindowController: NSMenuItemValidation {
         switch item.action {
         case #selector(setArrangement(_:)): item.state = item.tag == pages.arrangement.rawValue ? .on : .off
         case #selector(toggleContinuous(_:)): item.state = pages.continuous ? .on : .off
+        case #selector(showSidebarTab(_:)):
+            item.state = !split.splitViewItems[0].isCollapsed && item.tag == sidebar.tab.rawValue ? .on : .off
         case #selector(fitWidth(_:)): item.state = pages.fit == .width ? .on : .off
         case #selector(fitPage(_:)): item.state = pages.fit == .page ? .on : .off
+        case #selector(toggleBookmark(_:)): item.title = isBookmarked ? "Remove Bookmark" : "Add Bookmark"
         case #selector(goBack(_:)): return pages.canGoBack
         case #selector(goForward(_:)): return pages.canGoForward
         case #selector(findNext(_:)), #selector(findPrevious(_:)): return !hits.isEmpty
@@ -247,7 +382,8 @@ extension ReaderWindowController: NSToolbarDelegate {
     private static let view = NSToolbarItem.Identifier("view")
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator, Self.page, .flexibleSpace, Self.zoom, Self.view, searchItem.itemIdentifier]
+        [.toggleSidebar, .sidebarTrackingSeparator, Self.page, .flexibleSpace, Self.zoom, Self.view,
+         bookmarkItem.itemIdentifier, searchItem.itemIdentifier]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -259,7 +395,7 @@ extension ReaderWindowController: NSToolbarDelegate {
         switch id {
         case Self.page:
             let item = NSToolbarItem(itemIdentifier: id)
-            item.label = "Pagina"
+            item.label = "Page"
             let stack = NSStackView(views: [pageField, pageCountLabel])
             stack.spacing = 6
             stack.edgeInsets = NSEdgeInsets(top: 0, left: 6, bottom: 0, right: 8)
@@ -279,16 +415,16 @@ extension ReaderWindowController: NSToolbarDelegate {
             let group = NSToolbarItemGroup(itemIdentifier: id)
             group.label = "Zoom"
             group.subitems = [
-                button("minus.magnifyingglass", "Riduci", #selector(zoomOut(_:))),
-                button("arrow.left.and.right", "Adatta alla larghezza", #selector(fitWidth(_:))),
-                button("plus.magnifyingglass", "Ingrandisci", #selector(zoomIn(_:))),
+                button("minus.magnifyingglass", "Zoom Out", #selector(zoomOut(_:))),
+                button("arrow.left.and.right", "Fit Width", #selector(fitWidth(_:))),
+                button("plus.magnifyingglass", "Zoom In", #selector(zoomIn(_:))),
             ]
             return group
         case Self.view:
             let item = NSMenuToolbarItem(itemIdentifier: id)
-            item.image = NSImage(systemSymbolName: "book", accessibilityDescription: "Vista")
-            item.label = "Vista"
-            item.toolTip = "Disposizione delle pagine"
+            item.image = NSImage(systemSymbolName: "book", accessibilityDescription: "View")
+            item.label = "View"
+            item.toolTip = "Page Layout"
             item.showsIndicator = true
             item.menu = NSMenu()
             // The button takes the first item as its title and doesn't list it.
@@ -296,6 +432,12 @@ extension ReaderWindowController: NSToolbarDelegate {
             item.menu.addItem(withTitle: item.label, action: nil, keyEquivalent: "").isHidden = true
             MainMenu.addViewItems(to: item.menu, target: self, shortcuts: false)
             return item
+        case bookmarkItem.itemIdentifier:
+            bookmarkItem.isBordered = true
+            bookmarkItem.target = self
+            bookmarkItem.action = #selector(toggleBookmark(_:))
+            updateBookmarkItem()
+            return bookmarkItem
         case searchItem.itemIdentifier:
             return searchItem
         default:

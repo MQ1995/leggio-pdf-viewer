@@ -1,13 +1,20 @@
 import PDFKit
 // End-to-end test of the real window. Usage: Tests/run.sh file.pdf [screenshot folder]
 
+setvbuf(stdout, nil, _IONBF, 0) // Keeps the last lines if something crashes.
+alarm(900) // Ends the tests if they hang.
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let url = URL(fileURLWithPath: CommandLine.arguments[1])
 let shots = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : nil
 var failures = 0
+var skipped = 0
 
-func check(_ ok: Bool, _ name: String, _ detail: String = "") {
+/// The pools release temporary objects straight away, as a running app does after each event.
+/// Otherwise they would keep old documents alive and look like leaks.
+func check(_ condition: @autoclosure () throws -> Bool, _ name: String, _ detail: @autoclosure () -> String = "") rethrows {
+    let ok = try autoreleasepool { try condition() }
+    let detail = autoreleasepool { detail() }
     print(ok ? "ok  " : "FAIL", name, detail)
     if !ok { failures += 1 }
 }
@@ -15,12 +22,22 @@ func check(_ ok: Bool, _ name: String, _ detail: String = "") {
 @discardableResult
 func wait(_ timeout: TimeInterval = 10, until condition: () -> Bool) -> Double? {
     let start = Date()
-    while !condition() {
+    while !autoreleasepool(invoking: condition) {
         if Date().timeIntervalSince(start) > timeout { return nil }
         // Without a pool, temporary objects would pile up and distort the memory figures.
         _ = autoreleasepool { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002)) }
     }
     return Date().timeIntervalSince(start) * 1000
+}
+
+/// The tests drive the window themselves, so it can't respond to clicks. It's kept invisible,
+/// or it would look like a copy of the app that has frozen and can't be closed.
+func showInvisibly(_ window: NSWindow, _ frame: NSRect) {
+    window.alphaValue = 0
+    window.ignoresMouseEvents = true
+    window.tabbingMode = .disallowed
+    window.setFrame(frame, display: true)
+    window.orderBack(nil)
 }
 
 func settle(_ seconds: Double) { _ = wait(seconds) { false } }
@@ -35,16 +52,21 @@ func memory() -> Int {
 }
 
 let opened = Date()
-let pdf = PDFDocument(url: url)!
-let controller = ReaderWindowController(pdf: pdf, url: url)
+let content = try LoadedPDF(url)
+let pdf = content.document
+// Never touches the user's real bookmarks.
+let testBookmarks = FileManager.default.temporaryDirectory.appendingPathComponent("LeggioTests-\(UUID().uuidString).json")
+let controller = ReaderWindowController(content, url: url, bookmarkStore: BookmarkStore(file: testBookmarks))
 let window = controller.window!
-window.setFrame(NSRect(x: 60, y: 60, width: 1200, height: 850), display: true)
-window.orderBack(nil)
+showInvisibly(window, NSRect(x: 60, y: 60, width: 1200, height: 850))
+(window.contentViewController as? NSSplitViewController)?.splitViewItems.first?.isCollapsed = false
 let pages = controller.pages
 let canvas = pages.canvas
 let clip = pages.contentView
 
-func shot(_ name: String) {
+func shot(_ name: String) { snapshotWindow(window, name) }
+
+func snapshotWindow(_ window: NSWindow, _ name: String) {
     guard let shots, let view = window.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
     view.cacheDisplay(in: view.bounds, to: rep)
     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(shots)/\(name).png"))
@@ -55,6 +77,7 @@ func sharp(_ name: String) {
     check(time != nil, "\(name): sharp", time.map { String(format: "%.0f ms", $0) } ?? "timeout")
 }
 
+controller.sidebar.show(.outline) // The last tab is remembered, even from a run that was interrupted.
 check(wait { canvas.isSharp } != nil, "opens", String(format: "%.0f ms from open to sharp page", Date().timeIntervalSince(opened) * 1000))
 check(abs(clip.bounds.width - canvas.frame.width) < 1, "fits width")
 
@@ -87,7 +110,7 @@ if let item = window.toolbar?.items.compactMap({ $0 as? NSMenuToolbarItem }).fir
     let buttons = (window.contentView?.superview).map(popUps) ?? []
     print("     toolbar pop-up buttons: \(buttons.map { "pullsDown \($0.pullsDown), \($0.numberOfItems) items" })")
     let listed = item.menu.items.dropFirst().filter { !$0.isHidden }
-    check(item.menu.items.first?.isHidden == true && listed.first?.title == "Pagina singola", "view button lists the single page",
+    check(item.menu.items.first?.isHidden == true && listed.first?.title == "Single Page", "view button lists the single page",
           "\(listed.filter { !$0.isSeparatorItem }.map(\.title))")
     for arrangement in [PageArrangement.double, .doubleWithCover, .single] {
         guard let choice = listed.first(where: { $0.action == #selector(ReaderWindowController.setArrangement(_:)) && $0.tag == arrangement.rawValue }),
@@ -167,7 +190,12 @@ let before = clip.bounds.origin
 for _ in 0..<5 { wheel(-20, -20); settle(0.02) }
 settle(0.5)
 let moved = CGPoint(x: clip.bounds.minX - before.x, y: clip.bounds.minY - before.y)
-check(moved.x > 1 && moved.y > 1, "diagonal scroll moves both axes", String(format: "x %.0f, y %.0f", moved.x, moved.y))
+if CGDisplayIsAsleep(CGMainDisplayID()) != 0 {
+    print("skip diagonal scroll: macOS doesn't process these events while the display is asleep")
+    skipped += 1
+} else {
+    check(moved.x > 1 && moved.y > 1, "diagonal scroll moves both axes", String(format: "x %.0f, y %.0f", moved.x, moved.y))
+}
 check(!pages.usesPredominantAxisScrolling, "axis lock is off")
 
 // Fast scrolling through the whole book
@@ -197,6 +225,71 @@ for page in stride(from: 100, to: min(160, pdf.pageCount), by: 1) {
 }
 print("     memory after reading 60 pages: \(memory()) MB")
 
+// Thumbnails must not slow down reading. Alternates runs with and without them, always on
+// new pages, so caches and a busy Mac affect both equally.
+let thumbnails = controller.sidebar.thumbnails
+func jumpTimes(_ targets: [Int]) -> [Double] {
+    targets.compactMap { page in
+        autoreleasepool { pages.go(to: page, remember: false) }
+        let time = wait { canvas.isSharp }
+        settle(0.05)
+        return time
+    }
+}
+func median(_ values: [Double]) -> Double { values.isEmpty ? -1 : values.sorted()[values.count / 2] }
+var without: [Double] = []
+var with: [Double] = []
+let jumpCount = 48
+let targets = (0..<jumpCount).map { 200 + $0 * max(1, (pdf.pageCount - 250) / jumpCount) }.filter { $0 < pdf.pageCount }
+for (round, start) in stride(from: 0, to: targets.count, by: 6).enumerated() {
+    let batch = Array(targets[start..<min(start + 6, targets.count)])
+    controller.sidebar.show(round % 2 == 0 ? .outline : .thumbnails)
+    settle(0.3)
+    if round % 2 == 0 { without += jumpTimes(batch) } else { with += jumpTimes(batch) }
+}
+check(with.count + without.count == targets.count, "every jump becomes sharp, with and without thumbnails")
+check(median(with) < median(without) * 1.25 + 10, "thumbnails don't slow down reading",
+      String(format: "median %.0f ms without, %.0f ms with; max %.0f and %.0f ms",
+             median(without), median(with), without.max() ?? -1, with.max() ?? -1))
+
+controller.sidebar.show(.thumbnails)
+pages.go(to: middle, remember: false)
+let thumbnailTime = wait { thumbnails.isComplete }
+check(thumbnailTime != nil, "visible thumbnails are drawn", String(format: "%.0f ms", thumbnailTime ?? -1))
+check(thumbnails.tableView.selectedRow == pages.currentPage, "thumbnails follow the current page")
+check(thumbnails.tableView.rows(in: thumbnails.tableView.visibleRect).contains(pages.currentPage), "the current thumbnail is visible")
+shot("thumbnails")
+thumbnails.onSelect?(middle + 7)
+check(pages.currentPage == middle + 7, "a thumbnail opens its page", "page \(pages.currentPage + 1)")
+
+slowest = 0
+total = 0
+for frame in 0..<frames {
+    let y = (canvas.frame.height - clip.bounds.height) * CGFloat(frame) / CGFloat(frames)
+    let t = Date()
+    autoreleasepool {
+        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: y))
+        pages.reflectScrolledClipView(clip)
+    }
+    let ms = Date().timeIntervalSince(t) * 1000
+    slowest = max(slowest, ms)
+    total += ms
+    settle(0.004)
+}
+check(slowest < 16, "fast scroll with thumbnails: main thread stays under 16 ms",
+      String(format: "mean %.2f, max %.1f ms", total / Double(frames), slowest))
+
+let beforeThumbnails = memory()
+// Right after a fast scroll, when rows are still being prepared as images arrive.
+var blank: [Int] = []
+for page in stride(from: 0, to: min(400, pdf.pageCount), by: 5) where blank.count < 3 {
+    autoreleasepool { thumbnails.tableView.scrollRowToVisible(page) }
+    if wait(3, until: { thumbnails.isComplete }) == nil { blank.append(page + 1) }
+}
+check(blank.isEmpty, "no thumbnail stays blank", blank.isEmpty ? "" : "near pages \(blank)")
+print("     memory after scrolling 400 thumbnails: \(memory()) MB, was \(beforeThumbnails) MB")
+controller.sidebar.show(.outline)
+
 // Text selection and copy, using real mouse events
 pages.go(to: middle)
 sharp("page for selection")
@@ -225,7 +318,24 @@ if let line = pdfPage.selection(for: NSRange(location: 200, length: 300))?.selec
 }
 
 // Search
-controller.searchItem.searchField.stringValue = "emoglobina"
+/// Long words from pages after the middle, so any PDF with text will do.
+func searchWords() -> [String] {
+    var words: [String] = []
+    for index in (middle + 10)..<min(middle + 40, pdf.pageCount) {
+        let text = pdf.page(at: index)?.string ?? ""
+        let word = text.components(separatedBy: CharacterSet.letters.inverted)
+            .first { word in word.count >= 8 && !words.contains { $0.caseInsensitiveCompare(word) == .orderedSame } }
+        if let word { words.append(word) }
+        if words.count == 2 { break }
+    }
+    return words
+}
+let words = searchWords()
+guard words.count == 2 else {
+    print("FAIL this PDF doesn't have enough text to test search")
+    exit(1)
+}
+controller.searchItem.searchField.stringValue = words[0]
 let searchStart = Date()
 controller.searchChanged()
 let first = wait(60) { !controller.hits.isEmpty }
@@ -238,7 +348,7 @@ check(zip(controller.hits, controller.hits.dropFirst()).allSatisfy { $0.page <= 
 check((controller.hits.first { $0.page >= middle }?.page ?? 0) == pages.currentPage, "search starts from the current page", "page \(pages.currentPage + 1)")
 print("     memory after the first search: \(memory()) MB")
 let count = controller.hits.count
-controller.searchItem.searchField.stringValue = "ipertensione"
+controller.searchItem.searchField.stringValue = words[1]
 controller.searchChanged()
 let again = wait(60) { !controller.isSearching }
 check(again != nil && count > 0, "second search", String(format: "%.1f s, %d results", (again ?? 0) / 1000, controller.hits.count))
@@ -249,6 +359,15 @@ let saved = pages.state
 let decoded = try! JSONDecoder().decode(ViewState.self, from: JSONEncoder().encode(saved))
 check(decoded.position.page == 321, "position is saved")
 
-print("     memory at the end: \(memory()) MB")
-print(failures == 0 ? "all passed" : "\(failures) failed")
+// Sidebar buttons
+check(controller.sidebar.picker.segmentCount == 3 && (0..<3).allSatisfy {
+    controller.sidebar.picker.image(forSegment: $0) != nil && (controller.sidebar.picker.label(forSegment: $0) ?? "").isEmpty
+}, "sidebar buttons are icons")
+check(window.toolbar?.items.contains { $0.itemIdentifier.rawValue == "bookmark" && $0.image != nil } == true, "bookmark button exists")
+
+print("     memory before the file tests: \(memory()) MB")
+try testFiles()
+try? FileManager.default.removeItem(at: testBookmarks)
+PDFSnapshot.removeOwn()
+print((failures == 0 ? "all passed" : "\(failures) failed") + (skipped == 0 ? "" : ", \(skipped) skipped"))
 exit(failures == 0 ? 0 : 1)

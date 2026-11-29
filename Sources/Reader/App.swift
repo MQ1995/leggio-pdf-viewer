@@ -3,34 +3,30 @@ import PDFKit
 /// NSDocument provides Open Recent, tabs, drag and drop onto the Dock icon and window restoration.
 @objc(ReaderDocument)
 final class ReaderDocument: NSDocument {
-    private var pdf: PDFDocument?
+    /// Handed over to the window, which replaces it when the file changes.
+    private var content: LoadedPDF?
 
     override class var autosavesInPlace: Bool { false }
     override class var readableTypes: [String] { ["com.adobe.pdf"] }
     override class var writableTypes: [String] { [] } // Strictly read-only.
     override class func isNativeType(_ type: String) -> Bool { type == "com.adobe.pdf" }
 
-    private func failure(_ message: String) -> NSError {
-        NSError(domain: "Leggio", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
-    }
-
     override func read(from url: URL, ofType typeName: String) throws {
-        guard let pdf = PDFDocument(url: url) else { throw failure("Il PDF non può essere aperto: potrebbe essere danneggiato.") }
-        if pdf.isLocked { throw failure("I PDF protetti da password non sono ancora supportati.") }
-        guard pdf.pageCount > 0 else { throw failure("Il PDF non contiene pagine.") }
-        self.pdf = pdf
+        content = try LoadedPDF(url)
     }
 
     override func makeWindowControllers() {
-        guard let pdf, let fileURL else { return }
-        addWindowController(ReaderWindowController(pdf: pdf, url: fileURL))
+        guard let content, let fileURL else { return }
+        addWindowController(ReaderWindowController(content, url: fileURL))
+        self.content = nil
     }
 
     override func printOperation(withSettings settings: [NSPrintInfo.AttributeKey: Any]) throws -> NSPrintOperation {
         let info = printInfo.copy() as! NSPrintInfo
         info.dictionary().addEntries(from: settings)
+        let pdf = (windowControllers.first as? ReaderWindowController)?.content.document
         guard let operation = pdf?.printOperation(for: info, scalingMode: .pageScaleDownToFit, autoRotate: true) else {
-            throw failure("Impossibile stampare questo PDF.")
+            throw NSError(domain: "Leggio", code: 1, userInfo: [NSLocalizedDescriptionKey: "This PDF can’t be printed."])
         }
         return operation
     }
@@ -49,16 +45,16 @@ enum MainMenu {
 
     static func addViewItems(to menu: NSMenu, target: AnyObject?, shortcuts: Bool) {
         typealias C = ReaderWindowController
-        let names = ["Pagina singola", "Due pagine", "Due pagine con copertina"]
+        let names = ["Single Page", "Two Pages", "Two Pages with Cover"]
         for arrangement in PageArrangement.allCases {
             add(menu, names[arrangement.rawValue], #selector(C.setArrangement(_:)), shortcuts ? "\(arrangement.rawValue + 1)" : "",
                 tag: arrangement.rawValue, target: target)
         }
         menu.addItem(.separator())
-        add(menu, "Scorrimento continuo", #selector(C.toggleContinuous(_:)), shortcuts ? "4" : "", target: target)
+        add(menu, "Continuous Scroll", #selector(C.toggleContinuous(_:)), shortcuts ? "4" : "", target: target)
         menu.addItem(.separator())
-        add(menu, "Adatta alla larghezza", #selector(C.fitWidth(_:)), shortcuts ? "8" : "", target: target)
-        add(menu, "Adatta alla pagina", #selector(C.fitPage(_:)), shortcuts ? "9" : "", target: target)
+        add(menu, "Fit Width", #selector(C.fitWidth(_:)), shortcuts ? "8" : "", target: target)
+        add(menu, "Fit Page", #selector(C.fitPage(_:)), shortcuts ? "9" : "", target: target)
     }
 
     static func build() -> NSMenu {
@@ -71,56 +67,62 @@ enum MainMenu {
         }
 
         let app = submenu("Leggio")
-        add(app, "Informazioni su Leggio", #selector(NSApplication.orderFrontStandardAboutPanel(_:)))
+        add(app, "About Leggio", #selector(NSApplication.orderFrontStandardAboutPanel(_:)))
         app.addItem(.separator())
-        add(app, "Nascondi Leggio", #selector(NSApplication.hide(_:)), "h")
-        add(app, "Nascondi altre", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option])
-        add(app, "Mostra tutte", #selector(NSApplication.unhideAllApplications(_:)))
+        add(app, "Hide Leggio", #selector(NSApplication.hide(_:)), "h")
+        add(app, "Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option])
+        add(app, "Show All", #selector(NSApplication.unhideAllApplications(_:)))
         app.addItem(.separator())
-        add(app, "Esci da Leggio", #selector(NSApplication.terminate(_:)), "q")
+        add(app, "Quit Leggio", #selector(NSApplication.terminate(_:)), "q")
 
         let file = submenu("File")
-        add(file, "Apri…", #selector(NSDocumentController.openDocument(_:)), "o")
-        let recent = NSMenu(title: "Apri recenti")
+        add(file, "Open…", #selector(NSDocumentController.openDocument(_:)), "o")
+        let recent = NSMenu(title: "Open Recent")
         // AppKit fills in the menu that contains this action.
-        add(recent, "Svuota menu", #selector(NSDocumentController.clearRecentDocuments(_:)))
-        add(file, "Apri recenti", nil).submenu = recent
+        add(recent, "Clear Menu", #selector(NSDocumentController.clearRecentDocuments(_:)))
+        add(file, "Open Recent", nil).submenu = recent
         file.addItem(.separator())
-        add(file, "Chiudi", #selector(NSWindow.performClose(_:)), "w")
+        add(file, "Close", #selector(NSWindow.performClose(_:)), "w")
         file.addItem(.separator())
-        add(file, "Stampa…", #selector(NSDocument.printDocument(_:)), "p")
+        add(file, "Print…", #selector(NSDocument.printDocument(_:)), "p")
 
-        let edit = submenu("Modifica")
-        add(edit, "Taglia", #selector(NSText.cut(_:)), "x")
-        add(edit, "Copia", #selector(NSText.copy(_:)), "c")
-        add(edit, "Incolla", #selector(NSText.paste(_:)), "v")
-        add(edit, "Seleziona tutto", #selector(NSText.selectAll(_:)), "a")
+        let edit = submenu("Edit")
+        add(edit, "Cut", #selector(NSText.cut(_:)), "x")
+        add(edit, "Copy", #selector(NSText.copy(_:)), "c")
+        add(edit, "Paste", #selector(NSText.paste(_:)), "v")
+        add(edit, "Select All", #selector(NSText.selectAll(_:)), "a")
         edit.addItem(.separator())
-        add(edit, "Cerca…", #selector(C.focusSearch(_:)), "f")
-        add(edit, "Risultato successivo", #selector(C.findNext(_:)), "g")
-        add(edit, "Risultato precedente", #selector(C.findPrevious(_:)), "g", [.command, .shift])
+        add(edit, "Find…", #selector(C.focusSearch(_:)), "f")
+        add(edit, "Find Next", #selector(C.findNext(_:)), "g")
+        add(edit, "Find Previous", #selector(C.findPrevious(_:)), "g", [.command, .shift])
 
-        let view = submenu("Vista")
+        let view = submenu("View")
         addViewItems(to: view, target: nil, shortcuts: true)
         view.addItem(.separator())
-        add(view, "Ingrandisci", #selector(C.zoomIn(_:)), "+")
-        add(view, "Riduci", #selector(C.zoomOut(_:)), "-")
-        add(view, "Dimensioni reali", #selector(C.actualSize(_:)), "0")
+        add(view, "Zoom In", #selector(C.zoomIn(_:)), "+")
+        add(view, "Zoom Out", #selector(C.zoomOut(_:)), "-")
+        add(view, "Actual Size", #selector(C.actualSize(_:)), "0")
         view.addItem(.separator())
-        add(view, "Mostra/nascondi indice", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .option])
-        add(view, "Schermo intero", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control])
+        // Same shortcuts as Preview.
+        for (tab, key) in [(SidebarController.Tab.thumbnails, "2"), (.outline, "3"), (.bookmarks, "5")] {
+            add(view, tab.title, #selector(C.showSidebarTab(_:)), key, [.command, .option], tag: tab.rawValue)
+        }
+        add(view, "Toggle Sidebar", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .option])
+        add(view, "Toggle Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control])
 
-        let go = submenu("Vai")
-        add(go, "Pagina successiva", #selector(C.nextPage(_:)), String(UnicodeScalar(NSDownArrowFunctionKey)!), .option)
-        add(go, "Pagina precedente", #selector(C.previousPage(_:)), String(UnicodeScalar(NSUpArrowFunctionKey)!), .option)
-        add(go, "Vai alla pagina…", #selector(C.focusPageField(_:)), "g", [.command, .option])
+        let go = submenu("Go")
+        add(go, "Next Page", #selector(C.nextPage(_:)), String(UnicodeScalar(NSDownArrowFunctionKey)!), .option)
+        add(go, "Previous Page", #selector(C.previousPage(_:)), String(UnicodeScalar(NSUpArrowFunctionKey)!), .option)
+        add(go, "Go to Page…", #selector(C.focusPageField(_:)), "g", [.command, .option])
         go.addItem(.separator())
-        add(go, "Indietro", #selector(C.goBack(_:)), "[")
-        add(go, "Avanti", #selector(C.goForward(_:)), "]")
+        add(go, "Back", #selector(C.goBack(_:)), "[")
+        add(go, "Forward", #selector(C.goForward(_:)), "]")
+        go.addItem(.separator())
+        add(go, "Add Bookmark", #selector(C.toggleBookmark(_:)), "d")
 
-        let window = submenu("Finestra")
-        add(window, "Contrai", #selector(NSWindow.performMiniaturize(_:)), "m")
-        add(window, "Zoom finestra", #selector(NSWindow.performZoom(_:)))
+        let window = submenu("Window")
+        add(window, "Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")
+        add(window, "Zoom", #selector(NSWindow.performZoom(_:)))
         NSApp.windowsMenu = window
         return main
     }
@@ -129,6 +131,9 @@ enum MainMenu {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool { false }
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
+
+    func applicationWillFinishLaunching(_ notification: Notification) { PDFSnapshot.removeStale() }
+    func applicationWillTerminate(_ notification: Notification) { PDFSnapshot.removeOwn() }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.activate()

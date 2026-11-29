@@ -11,5 +11,5 @@ swiftc -parse-as-library Sources/Reader/PageLayout.swift Tests/layout.swift -o "
 sources=(Sources/Reader/*.swift)
 swiftc -O -swift-version 5 -target arm64-apple-macos14.0 -module-name LeggioTests \
     -I Vendor/pdfium/include -L Vendor/pdfium/lib -Xlinker -rpath -Xlinker "$PWD/Vendor/pdfium/lib" \
-    ${sources:#*/main.swift} Tests/app/main.swift -o "$work/LeggioTests"
+    ${sources:#*/main.swift} Tests/app/*.swift -o "$work/LeggioTests"
 "$work/LeggioTests" "$pdf" $shots

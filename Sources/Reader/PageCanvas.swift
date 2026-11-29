@@ -91,7 +91,7 @@ final class PageCanvas: NSView {
         refresh()
     }
 
-    /// For the tests: true when everything on screen is drawn at the current zoom level.
+    /// True when everything on screen is drawn at the current zoom level.
     var isSharp: Bool {
         guard !isZooming, let visible = enclosingScrollView?.contentView.documentVisibleRect else { return false }
         return layout.pages(in: visible).allSatisfy { page in
@@ -322,7 +322,7 @@ final class PageCanvas: NSView {
     override func menu(for event: NSEvent) -> NSMenu? {
         guard selection?.string?.isEmpty == false else { return nil }
         let menu = NSMenu()
-        menu.addItem(withTitle: "Copia", action: #selector(copy(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Copy", action: #selector(copy(_:)), keyEquivalent: "")
         return menu
     }
 
