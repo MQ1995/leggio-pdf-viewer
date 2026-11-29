@@ -1,0 +1,5 @@
+module PDFium {
+    header "fpdfview.h"
+    link "pdfium"
+    export *
+}
