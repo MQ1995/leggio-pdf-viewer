@@ -80,7 +80,6 @@ iconutil -c icns /tmp/Leggio.iconset -o Assets/Leggio.icns
 
 - Password-protected PDFs aren't supported.
 - You can't add highlights or notes.
-- With some scanned PDFs, highlights and selections can be slightly off. This happens when the invisible OCR text doesn't line up with the letters on the page, and it affects other readers too.
 
 ## License
 
