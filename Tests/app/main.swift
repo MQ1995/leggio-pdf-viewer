@@ -318,6 +318,9 @@ if let line = pdfPage.selection(for: NSRange(location: 200, length: 300))?.selec
 }
 
 // Search
+testSelection(controller, page: middle)
+pages.go(to: middle)
+
 /// Long words from pages after the middle, so any PDF with text will do.
 func searchWords() -> [String] {
     var words: [String] = []

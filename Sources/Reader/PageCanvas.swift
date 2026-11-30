@@ -60,6 +60,9 @@ final class PageCanvas: NSView {
     private var hitsByPage: [Int: [SearchHit]] = [:]
     private var currentHit: SearchHit?
     private(set) var selection: PDFSelection?
+    /// What a drag selects: letters, or whole words or lines after a double or triple click.
+    private enum Granularity { case letter, word, line }
+    private var granularity = Granularity.letter
     private var anchor: (page: PDFPage, point: CGPoint)?
     private var pressedLink: PDFAnnotation?
     private var didDrag = false
@@ -287,26 +290,44 @@ final class PageCanvas: NSView {
         didDrag = false
         pressedLink = link(event)
         guard pressedLink == nil, let hit = hitTest(event) else { return }
+        if event.clickCount == 1, event.modifierFlags.contains(.shift), anchor != nil {
+            extendSelection(to: hit.page, at: hit.point)
+            return
+        }
         switch event.clickCount {
-        case 2:
-            select(hit.page.selectionForWord(at: hit.point))
-        case 3...:
-            select(hit.page.selectionForLine(at: hit.point))
-        default:
-            if event.modifierFlags.contains(.shift), let anchor {
-                select(document.selection(from: anchor.page, at: anchor.point, to: hit.page, at: hit.point))
-                return
-            }
-            select(nil)
+        case 2: granularity = .word
+        case 3...: granularity = .line
+        default: granularity = .letter
         }
         anchor = (hit.page, hit.point)
+        select(unit(on: hit.page, at: hit.point))
+    }
+
+    /// The word or line at a point. Nil when selecting letters, or where there's no text.
+    private func unit(on page: PDFPage, at point: CGPoint) -> PDFSelection? {
+        switch granularity {
+        case .letter: nil
+        case .word: page.selectionForWord(at: point)
+        case .line: page.selectionForLine(at: point)
+        }
+    }
+
+    /// Selects from the anchor to a point, including the whole word or line at both ends.
+    private func extendSelection(to page: PDFPage, at point: CGPoint) {
+        guard let anchor else { return }
+        let between = document.selection(from: anchor.page, at: anchor.point, to: page, at: point)
+        let ends = [unit(on: anchor.page, at: anchor.point), unit(on: page, at: point)].compactMap { $0 }
+        guard !ends.isEmpty else { return select(between) }
+        let whole = PDFSelection(document: document)
+        whole.add(ends + [between].compactMap { $0 }) // Text that overlaps is only included once.
+        select(whole)
     }
 
     override func mouseDragged(with event: NSEvent) {
         didDrag = true
-        guard pressedLink == nil, event.clickCount <= 1, let anchor, let hit = hitTest(event) else { return }
+        guard pressedLink == nil, anchor != nil, let hit = hitTest(event) else { return }
         autoscroll(with: event)
-        select(document.selection(from: anchor.page, at: anchor.point, to: hit.page, at: hit.point))
+        extendSelection(to: hit.page, at: hit.point)
     }
 
     override func mouseUp(with event: NSEvent) {
