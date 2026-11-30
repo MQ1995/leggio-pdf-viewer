@@ -32,6 +32,12 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
     private var watcher: FileWatcher?
     private let split = NSSplitViewController()
     private let pagesContainer = NSView()
+    let findBar = FindBar()
+    private var findBarHeight: NSLayoutConstraint?
+    /// Whether this search opened the sidebar, which then has to be closed at the end.
+    private var didOpenSidebar = false
+    /// Whether the history already has the place where this search started.
+    private var hasSavedStart = false
 
     private let pageField = NSTextField()
     private let pageCountLabel = NSTextField(labelWithString: "")
@@ -39,6 +45,7 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
     private let bookmarkItem = NSToolbarItem(itemIdentifier: .init("bookmark"))
     private(set) var hits: [SearchHit] = []
     private var hitIndex: Int?
+    var currentHit: SearchHit? { hitIndex.map { hits[$0] } }
     private(set) var isSearching = false
     private var query = ""
 
@@ -92,11 +99,12 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
             guard let self else { return }
             setBookmarks(bookmarks.map { $0.page == page ? Bookmark(page: page, title: title) : $0 })
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(saveState),
+        NotificationCenter.default.addObserver(self, selector: #selector(appWillTerminate),
                                                name: NSApplication.willTerminateNotification, object: nil)
         // If they can't be read, saving fails with a message instead of replacing them.
         bookmarks = (try? bookmarkStore.bookmarks(for: url)) ?? []
         sidebar.bookmarks.bookmarks = bookmarks
+        setUpSearch()
         install()
         window.makeFirstResponder(pages.canvas)
         pageChanged()
@@ -128,13 +136,25 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
         pages.translatesAutoresizingMaskIntoConstraints = false
         pagesContainer.addSubview(pages)
         NSLayoutConstraint.activate([
-            pages.topAnchor.constraint(equalTo: pagesContainer.safeAreaLayoutGuide.topAnchor),
+            pages.topAnchor.constraint(equalTo: findBar.bottomAnchor),
             pages.bottomAnchor.constraint(equalTo: pagesContainer.bottomAnchor),
             pages.leadingAnchor.constraint(equalTo: pagesContainer.safeAreaLayoutGuide.leadingAnchor),
             pages.trailingAnchor.constraint(equalTo: pagesContainer.trailingAnchor),
         ])
         pages.onPageChange = { [weak self] in self?.pageChanged() }
         pages.canvas.onLink = { [weak self] in self?.open($0) }
+        pages.onCancel = { [weak self] in
+            guard let self, isSearchOpen else { return false }
+            closeSearch()
+            return true
+        }
+        pages.canvas.onFind = { [weak self] text, place in
+            guard let self else { return }
+            searchItem.beginSearchInteraction() // Return then goes to the next result.
+            searchItem.searchField.stringValue = text
+            query = text
+            startSearch(reveal: false, at: place)
+        }
         outline.onSelect = { [weak self] item in
             guard let page = item.page else { return }
             self?.pages.go(to: page, point: item.point)
@@ -167,15 +187,43 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
         startSearch(reveal: false)
     }
 
+    private func setUpSearch() {
+        findBar.translatesAutoresizingMaskIntoConstraints = false
+        findBar.isHidden = true
+        pagesContainer.addSubview(findBar)
+        let height = findBar.heightAnchor.constraint(equalToConstant: 0)
+        findBarHeight = height
+        NSLayoutConstraint.activate([
+            findBar.topAnchor.constraint(equalTo: pagesContainer.safeAreaLayoutGuide.topAnchor),
+            findBar.leadingAnchor.constraint(equalTo: pagesContainer.safeAreaLayoutGuide.leadingAnchor),
+            findBar.trailingAnchor.constraint(equalTo: pagesContainer.trailingAnchor),
+            height,
+        ])
+        findBar.onNext = { [weak self] in self?.step(1) }
+        findBar.onPrevious = { [weak self] in self?.step(-1) }
+        findBar.onDone = { [weak self] in self?.closeSearch() }
+        sidebar.results.chapter = { [weak self] page in self?.outline.item(forPage: page) }
+        sidebar.results.onCancel = { [weak self] in self?.closeSearch() }
+        sidebar.results.onSelect = { [weak self] id in
+            guard let self, let index = hits.firstIndex(where: { $0.id == id }) else { return }
+            showHit(index)
+        }
+    }
+
     private func setUpControls() {
-        pageField.alignment = .right
-        pageField.bezelStyle = .roundedBezel
+        pageField.alignment = .center
+        pageField.isBordered = false
+        pageField.drawsBackground = false
+        pageField.focusRingType = .none // Its background shows where it is.
+        pageField.toolTip = "Go to Page (⌥⌘G)"
         pageField.target = self
         pageField.action = #selector(pageEntered)
         pageField.cell?.sendsActionOnEndEditing = false
-        pageField.widthAnchor.constraint(equalToConstant: 56).isActive = true
         pageField.setAccessibilityLabel("Page number")
         pageCountLabel.textColor = .secondaryLabelColor
+        // Without a limit, it fills all the free space in the toolbar.
+        searchItem.preferredWidthForSearchField = 180
+        searchItem.searchField.widthAnchor.constraint(lessThanOrEqualToConstant: 180).isActive = true
         searchItem.searchField.delegate = self
         searchItem.searchField.placeholderString = "Search"
         searchItem.searchField.target = self
@@ -184,13 +232,19 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         saveState()
+        closeSidebarAfterSearch() // Its state is remembered for the next window.
         watcher?.stop()
         parts.search.cancel()
     }
 
     func windowDidResignMain(_ notification: Notification) { saveState() }
 
-    @objc private func saveState() { StateStore.save(pages.state, for: fileURL) }
+    @objc private func appWillTerminate() {
+        saveState()
+        closeSidebarAfterSearch()
+    }
+
+    private func saveState() { StateStore.save(pages.state, for: fileURL) }
 
     private func pageChanged() {
         if pageField.currentEditor() == nil { pageField.stringValue = "\(pages.currentPage + 1)" }
@@ -240,7 +294,10 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
     @objc func fitPage(_ sender: Any?) { pages.setFit(.page) }
     @objc func nextPage(_ sender: Any?) { pages.turn(by: 1) }
     @objc func previousPage(_ sender: Any?) { pages.turn(by: -1) }
-    @objc func goBack(_ sender: Any?) { pages.goBack() }
+    @objc func goBack(_ sender: Any?) {
+        pages.goBack()
+        hasSavedStart = false // Going on with the search should remember this place too.
+    }
     @objc func goForward(_ sender: Any?) { pages.goForward() }
 
     // MARK: Bookmarks
@@ -291,14 +348,16 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
     }
 
     /// `reveal` goes to the first result. After a reload, the page should stay where it is.
-    private func startSearch(reveal: Bool) {
+    /// `place` is the selected text being searched for, which becomes the current result.
+    private func startSearch(reveal: Bool, at place: SearchHit? = nil) {
         parts.search.cancel()
         hits = []
         hitIndex = nil
         isSearching = query.count >= 2
+        setSearchOpen(isSearching)
         showHits()
         guard isSearching else { return }
-        parts.search.search(query, from: pages.currentPage, onHits: { [weak self] found in
+        parts.search.search(query, from: place?.page ?? pages.currentPage, onHits: { [weak self] found in
             guard let self, let last = found.last else { return }
             // Results before the starting page arrive last, so keep the list in page order.
             let position = hits.firstIndex { $0.page > last.page } ?? hits.count
@@ -309,7 +368,10 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
             } else if reveal {
                 showHit(position) // The first batch holds the match closest to the page being read.
             } else {
-                hitIndex = position
+                let selected = found.firstIndex { hit in
+                    hit.page == place?.page && hit.rects.contains { rect in place!.rects.contains { $0.intersects(rect) } }
+                }
+                hitIndex = position + (selected ?? 0)
                 showHits()
             }
         }, onFinish: { [weak self] in
@@ -318,21 +380,53 @@ final class ReaderWindowController: NSWindowController, NSWindowDelegate {
         })
     }
 
+    var isSearchOpen: Bool { !findBar.isHidden }
+
+    /// Shows or hides the bar and the results. Only called when a search begins or ends, so
+    /// closing the sidebar during a search is fine.
+    private func setSearchOpen(_ open: Bool) {
+        guard open != isSearchOpen else { return }
+        findBar.isHidden = !open
+        findBarHeight?.constant = open ? FindBar.height : 0
+        hasSavedStart = false
+        // Not animated: the page would be drawn again for every width in between.
+        let sidebarItem = split.splitViewItems[0]
+        if open {
+            sidebar.beginSearch()
+            didOpenSidebar = sidebarItem.isCollapsed
+            if didOpenSidebar { sidebarItem.isCollapsed = false }
+        } else {
+            closeSidebarAfterSearch()
+            sidebar.endSearch()
+        }
+        // Results are revealed next, which depends on how much of the page is visible.
+        pagesContainer.layoutSubtreeIfNeeded()
+    }
+
+    /// Leaves it open if it's now being used for something else.
+    private func closeSidebarAfterSearch() {
+        if didOpenSidebar, sidebar.tab == .results { split.splitViewItems[0].isCollapsed = true }
+        didOpenSidebar = false
+    }
+
+    func closeSearch() {
+        searchItem.searchField.stringValue = ""
+        query = ""
+        startSearch(reveal: false)
+        searchItem.endSearchInteraction()
+        window?.makeFirstResponder(pages.canvas)
+    }
+
     private func showHit(_ index: Int) {
         hitIndex = index
-        pages.reveal(hits[index])
+        if pages.reveal(hits[index], remember: !hasSavedStart) { hasSavedStart = true }
         showHits()
     }
 
     private func showHits() {
-        pages.canvas.showHits(hits, current: hitIndex.map { hits[$0] })
-        if query.count < 2 {
-            window?.subtitle = ""
-        } else if hits.isEmpty {
-            window?.subtitle = isSearching ? "Searching…" : "No results"
-        } else {
-            window?.subtitle = "\(hitIndex.map { "\($0 + 1) of " } ?? "")\(hits.count)\(isSearching ? "+" : "") \(hits.count == 1 ? "result" : "results")"
-        }
+        pages.showHits(hits, current: hitIndex.map { hits[$0] })
+        findBar.update(query: query, current: hitIndex, count: hits.count, isSearching: isSearching)
+        sidebar.results.update(hits, current: currentHit?.id, isSearching: isSearching)
     }
 
     private func step(_ delta: Int) {
@@ -350,6 +444,10 @@ extension ReaderWindowController: NSMenuItemValidation {
         case #selector(setArrangement(_:)): item.state = item.tag == pages.arrangement.rawValue ? .on : .off
         case #selector(toggleContinuous(_:)): item.state = pages.continuous ? .on : .off
         case #selector(showSidebarTab(_:)):
+            if item.tag == SidebarController.Tab.results.rawValue, !sidebar.isSearching {
+                item.state = .off
+                return false
+            }
             item.state = !split.splitViewItems[0].isCollapsed && item.tag == sidebar.tab.rawValue ? .on : .off
         case #selector(fitWidth(_:)): item.state = pages.fit == .width ? .on : .off
         case #selector(fitPage(_:)): item.state = pages.fit == .page ? .on : .off
@@ -365,7 +463,12 @@ extension ReaderWindowController: NSMenuItemValidation {
 
 extension ReaderWindowController: NSSearchFieldDelegate {
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        guard control === searchItem.searchField, selector == #selector(NSResponder.insertNewline(_:)) else { return false }
+        guard control === searchItem.searchField else { return false }
+        if selector == #selector(NSResponder.cancelOperation(_:)) {
+            closeSearch()
+            return true
+        }
+        guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
         let text = searchItem.searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if text != query {
             searchChanged()
@@ -396,29 +499,61 @@ extension ReaderWindowController: NSToolbarDelegate {
         case Self.page:
             let item = NSToolbarItem(itemIdentifier: id)
             item.label = "Page"
-            let stack = NSStackView(views: [pageField, pageCountLabel])
+            // The toolbar hides a text field's own border, so this shows that the number can be edited.
+            let background = NSBox()
+            background.boxType = .custom
+            background.borderWidth = 0
+            background.cornerRadius = 6
+            background.fillColor = .secondarySystemFill // Adapts to light and dark mode.
+            background.contentViewMargins = .zero
+            pageField.translatesAutoresizingMaskIntoConstraints = false
+            background.addSubview(pageField)
+            NSLayoutConstraint.activate([
+                background.widthAnchor.constraint(equalToConstant: 52),
+                background.heightAnchor.constraint(equalToConstant: 22),
+                pageField.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 2),
+                pageField.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -2),
+                pageField.centerYAnchor.constraint(equalTo: background.centerYAnchor),
+            ])
+            let label = NSTextField(labelWithString: "Page")
+            let stack = NSStackView(views: [label, background, pageCountLabel])
             stack.spacing = 6
-            stack.edgeInsets = NSEdgeInsets(top: 0, left: 6, bottom: 0, right: 8)
+            stack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
             item.view = stack
             return item
         case Self.zoom:
-            func button(_ symbol: String, _ label: String, _ action: Selector) -> NSToolbarItem {
-                let item = NSToolbarItem(itemIdentifier: .init("zoom." + symbol))
-                item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
-                item.label = label
-                item.toolTip = label
-                item.isBordered = true
-                item.target = self
-                item.action = action
-                return item
+            func symbol(_ name: String, _ title: String) -> NSImage {
+                NSImage(systemSymbolName: name, accessibilityDescription: title)!
             }
+            let buttons: [(title: String, image: NSImage, action: Selector)] = [
+                ("Zoom Out", symbol("minus.magnifyingglass", "Zoom Out"), #selector(zoomOut(_:))),
+                ("Fit Width", .fitWidth, #selector(fitWidth(_:))),
+                ("Zoom In", symbol("plus.magnifyingglass", "Zoom In"), #selector(zoomIn(_:))),
+            ]
             let group = NSToolbarItemGroup(itemIdentifier: id)
             group.label = "Zoom"
-            group.subitems = [
-                button("minus.magnifyingglass", "Zoom Out", #selector(zoomOut(_:))),
-                button("arrow.left.and.right", "Fit Width", #selector(fitWidth(_:))),
-                button("plus.magnifyingglass", "Zoom In", #selector(zoomIn(_:))),
-            ]
+            // Used in the menu that appears when the window is narrow.
+            group.subitems = buttons.map { button in
+                let item = NSToolbarItem(itemIdentifier: .init("zoom." + button.title))
+                item.label = button.title
+                item.image = button.image
+                item.target = self
+                item.action = button.action
+                return item
+            }
+            // Standard toolbar buttons have wide gaps between them, and a segmented control has dividers.
+            let stack = NSStackView(views: buttons.map { button in
+                let view = NSButton(image: button.image, target: self, action: button.action)
+                view.bezelStyle = .toolbar
+                view.showsBorderOnlyWhileMouseInside = true
+                view.toolTip = button.title
+                view.widthAnchor.constraint(equalToConstant: 34).isActive = true
+                return view
+            })
+            stack.spacing = 0
+            // Keeps the highlight of the first and last buttons away from the edges.
+            stack.edgeInsets = NSEdgeInsets(top: 0, left: 5, bottom: 0, right: 5)
+            group.view = stack
             return group
         case Self.view:
             let item = NSMenuToolbarItem(itemIdentifier: id)
@@ -444,6 +579,40 @@ extension ReaderWindowController: NSToolbarDelegate {
             return nil
         }
     }
+}
+
+extension NSImage {
+    /// An arrow between two dashed edges. There's no system symbol like it.
+    static let fitWidth: NSImage = {
+        let image = NSImage(size: NSSize(width: 20, height: 16), flipped: false) { _ in
+            NSColor.black.set()
+            let edges = NSBezierPath()
+            for x in [1.0, 19.0] {
+                edges.move(to: NSPoint(x: x, y: 1.5))
+                edges.line(to: NSPoint(x: x, y: 14.5))
+            }
+            edges.lineWidth = 1.3
+            edges.lineCapStyle = .round
+            edges.setLineDash([2, 3.5], count: 2, phase: 0)
+            edges.stroke()
+            let arrow = NSBezierPath()
+            arrow.move(to: NSPoint(x: 4, y: 8))
+            arrow.line(to: NSPoint(x: 16, y: 8))
+            for (tip, back) in [(4.0, 6.9), (16.0, 13.1)] {
+                arrow.move(to: NSPoint(x: back, y: 10.9))
+                arrow.line(to: NSPoint(x: tip, y: 8))
+                arrow.line(to: NSPoint(x: back, y: 5.1))
+            }
+            arrow.lineWidth = 1.4
+            arrow.lineCapStyle = .round
+            arrow.lineJoinStyle = .round
+            arrow.stroke()
+            return true
+        }
+        image.isTemplate = true // Takes the toolbar's color, in light and dark mode.
+        image.accessibilityDescription = "Fit Width"
+        return image
+    }()
 }
 
 /// Remembers page, zoom and view for each file.

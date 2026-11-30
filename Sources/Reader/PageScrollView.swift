@@ -41,6 +41,11 @@ final class PageScrollView: NSScrollView {
     private(set) var fit: Fit
     private(set) var currentPage: Int
     private var reportedPage: Int?
+    let markers = ScrollMarkers()
+    private var hits: [SearchHit] = []
+    private var currentHit: SearchHit?
+    /// Called for Esc. Returns whether there was something to close.
+    var onCancel: (() -> Bool)?
     var onPageChange: (() -> Void)?
 
     private var pendingState: ViewState?
@@ -78,6 +83,7 @@ final class PageScrollView: NSScrollView {
         minMagnification = 0.1
         maxMagnification = 10
 
+        addSubview(markers)
         contentView.postsBoundsChangedNotifications = true
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(boundsChanged), name: NSView.boundsDidChangeNotification, object: contentView)
@@ -126,6 +132,7 @@ final class PageScrollView: NSScrollView {
 
     private func viewportChanged() {
         guard !isAdjusting, pendingState == nil else { return }
+        updateMarkersVisibility()
         canvas.refresh()
         let visible = contentView.documentVisibleRect
         let probe = CGPoint(x: visible.midX - 1, y: visible.minY + visible.height * 0.3)
@@ -148,6 +155,43 @@ final class PageScrollView: NSScrollView {
         isAdjusting = true
         canvas.layout = PageLayout(pageSizes: pageSizes, arrangement: arrangement, continuous: continuous, currentPage: currentPage)
         isAdjusting = false
+        updateMarkers()
+    }
+
+    // MARK: Search results
+
+    func showHits(_ newHits: [SearchHit], current: SearchHit?) {
+        canvas.showHits(newHits, current: current)
+        hits = newHits
+        currentHit = current
+        updateMarkers()
+    }
+
+    override func tile() {
+        super.tile()
+        guard let verticalScroller, markers.superview === self else { return }
+        markers.frame = verticalScroller.frame
+        updateMarkers()
+    }
+
+    /// Where a result is in what can be scrolled to, from 0 to 1. Without continuous
+    /// scrolling that's only the current page, so most results aren't in it.
+    private func fraction(_ hit: SearchHit) -> CGFloat? {
+        guard let rect = hit.rects.first, let frame = canvas.layout.frame(ofPage: hit.page) else { return nil }
+        return (frame.minY + rect.midY) / max(canvas.frame.height, 1)
+    }
+
+    private func updateMarkers() {
+        guard let verticalScroller else { return }
+        var track = verticalScroller.rect(for: .knobSlot)
+        if track.isEmpty { track = verticalScroller.bounds }
+        markers.show(hits.compactMap(fraction), current: currentHit.flatMap(fraction), track: track)
+        updateMarkersVisibility()
+    }
+
+    /// Nothing to show if the whole document is on screen, which also depends on the zoom.
+    private func updateMarkersVisibility() {
+        markers.isHidden = hits.isEmpty || canvas.frame.height <= contentView.bounds.height + 1
     }
 
     func setView(arrangement: PageArrangement, continuous: Bool) {
@@ -266,17 +310,24 @@ final class PageScrollView: NSScrollView {
     }
 
     /// Scrolls only if needed, so stepping through nearby results doesn't make the page jump.
-    func reveal(_ hit: SearchHit) {
-        guard let first = hit.rects.first else { return }
+    /// Returns whether it did. `remember` adds the previous position to the history.
+    @discardableResult
+    func reveal(_ hit: SearchHit, remember: Bool = false) -> Bool {
+        guard let first = hit.rects.first, pageSizes.indices.contains(hit.page) else { return false }
         if let frame = canvas.layout.frame(ofPage: hit.page),
-           contentView.documentVisibleRect.contains(first.offsetBy(dx: frame.minX, dy: frame.minY)) { return }
+           contentView.documentVisibleRect.contains(first.offsetBy(dx: frame.minX, dy: frame.minY)) { return false }
+        if remember {
+            backStack.append(position)
+            forwardStack.removeAll()
+        }
         go(to: hit.page, point: CGPoint(x: first.minX, y: first.minY - contentView.bounds.height / 3), remember: false)
-        guard let frame = canvas.layout.frame(ofPage: hit.page) else { return }
+        guard let frame = canvas.layout.frame(ofPage: hit.page) else { return true }
         let target = first.offsetBy(dx: frame.minX, dy: frame.minY)
         let visible = contentView.documentVisibleRect
         if target.minX < visible.minX || target.maxX > visible.maxX {
             scroll(to: CGPoint(x: target.midX - visible.width / 2, y: visible.minY))
         }
+        return true
     }
 
     /// Carried over when the document is reloaded.
@@ -346,6 +397,7 @@ final class PageScrollView: NSScrollView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53, onCancel?() == true { return } // Esc
         guard event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
               let key = event.specialKey ?? (event.charactersIgnoringModifiers == " " ? .pageDown : nil)
         else { return super.keyDown(with: event) }

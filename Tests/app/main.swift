@@ -319,6 +319,8 @@ if let line = pdfPage.selection(for: NSRange(location: 200, length: 300))?.selec
 
 // Search
 testSelection(controller, page: middle)
+testParagraphs()
+testContextMenu(controller, page: middle)
 pages.go(to: middle)
 
 /// Long words from pages after the middle, so any PDF with text will do.
@@ -362,13 +364,64 @@ let saved = pages.state
 let decoded = try! JSONDecoder().decode(ViewState.self, from: JSONEncoder().encode(saved))
 check(decoded.position.page == 321, "position is saved")
 
+testSnippets()
+testLargeSearch(controller, word: words[0], from: middle)
+controller.sidebar.show(.outline)
+
 // Sidebar buttons
 check(controller.sidebar.picker.segmentCount == 3 && (0..<3).allSatisfy {
     controller.sidebar.picker.image(forSegment: $0) != nil && (controller.sidebar.picker.label(forSegment: $0) ?? "").isEmpty
 }, "sidebar buttons are icons")
 check(window.toolbar?.items.contains { $0.itemIdentifier.rawValue == "bookmark" && $0.image != nil } == true, "bookmark button exists")
 
+// Zoom buttons and search field
+if let group = window.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "zoom" }) as? NSToolbarItemGroup,
+   let buttons = (group.view as? NSStackView)?.arrangedSubviews as? [NSButton], buttons.count == 3 {
+    let frames = buttons.map { $0.convert($0.bounds, to: nil) }
+    check(zip(frames, frames.dropFirst()).allSatisfy { abs($1.minX - $0.maxX) < 0.6 } && Set(frames.map { $0.width.rounded() }).count == 1,
+          "zoom buttons are evenly spaced, without gaps", "\(frames.map { "\(Int($0.minX))-\(Int($0.maxX))" })")
+    let edges = group.view!.convert(group.view!.bounds, to: nil)
+    check(frames[0].minX - edges.minX >= 4 && edges.maxX - frames[2].maxX >= 4 && abs((frames[0].minX - edges.minX) - (edges.maxX - frames[2].maxX)) < 1,
+          "zoom buttons keep away from the edges", String(format: "%.0f and %.0f points", frames[0].minX - edges.minX, edges.maxX - frames[2].maxX))
+    check(buttons[1].image?.isTemplate == true && buttons[1].image?.accessibilityDescription == "Fit Width",
+          "the fit width icon adapts to light and dark mode")
+    check(buttons.allSatisfy { $0.toolTip?.isEmpty == false } && group.subitems.map(\.label) == ["Zoom Out", "Fit Width", "Zoom In"]
+            && group.subitems.allSatisfy { $0.target === controller && $0.action != nil },
+          "zoom buttons have tooltips, and work in the menu for narrow windows")
+    let start = pages.magnification
+    buttons[2].performClick(nil)
+    let larger = pages.magnification
+    buttons[0].performClick(nil)
+    check(larger > start && pages.magnification < larger, "zoom buttons zoom in and out")
+    buttons[1].performClick(nil)
+    check(pages.fit == .width, "the middle button fits the width")
+} else {
+    check(false, "zoom buttons exist")
+}
+let searchWidth = controller.searchItem.searchField.frame.width
+check(searchWidth > 120 && searchWidth <= 181, "the search field isn't too wide", String(format: "%.0f points", searchWidth))
+
+// Page number, which has to be recognisable and easy to edit
+if let view = window.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "page" })?.view {
+    func fields(_ view: NSView) -> [NSTextField] { (view as? NSTextField).map { [$0] } ?? view.subviews.flatMap(fields) }
+    let texts = fields(view)
+    pages.go(to: middle)
+    check(texts.map(\.stringValue) == ["Page", "\(middle + 1)", "of \(pdf.pageCount)"], "the toolbar says “Page N of M”", "\(texts.map(\.stringValue))")
+    if let field = texts.first(where: \.isEditable), let action = field.action {
+        check(field.toolTip?.isEmpty == false && field.cell!.cellSize.width < field.bounds.width + 1, "the page number fits and has a tooltip",
+              String(format: "%.0f of %.0f points", field.cell!.cellSize.width, field.bounds.width))
+        field.stringValue = "42"
+        NSApp.sendAction(action, to: field.target, from: field)
+        check(pages.currentPage == 41, "typing a page number opens that page", "page \(pages.currentPage + 1)")
+    } else {
+        check(false, "the page number can be edited")
+    }
+} else {
+    check(false, "the page number exists")
+}
+
 print("     memory before the file tests: \(memory()) MB")
+try testSearch()
 try testFiles()
 try? FileManager.default.removeItem(at: testBookmarks)
 PDFSnapshot.removeOwn()

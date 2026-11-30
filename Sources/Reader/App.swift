@@ -88,13 +88,16 @@ enum MainMenu {
 
         let edit = submenu("Edit")
         add(edit, "Cut", #selector(NSText.cut(_:)), "x")
-        add(edit, "Copy", #selector(NSText.copy(_:)), "c")
+        // Without a target, Copy also works in text fields.
+        PageCanvas.copyActions.forEach { edit.addItem($0.makeItem()) }
         add(edit, "Paste", #selector(NSText.paste(_:)), "v")
         add(edit, "Select All", #selector(NSText.selectAll(_:)), "a")
         edit.addItem(.separator())
         add(edit, "Find…", #selector(C.focusSearch(_:)), "f")
         add(edit, "Find Next", #selector(C.findNext(_:)), "g")
         add(edit, "Find Previous", #selector(C.findPrevious(_:)), "g", [.command, .shift])
+        edit.addItem(.separator())
+        PageCanvas.searchActions.forEach { edit.addItem($0.makeItem()) }
 
         let view = submenu("View")
         addViewItems(to: view, target: nil, shortcuts: true)
@@ -107,6 +110,7 @@ enum MainMenu {
         for (tab, key) in [(SidebarController.Tab.thumbnails, "2"), (.outline, "3"), (.bookmarks, "5")] {
             add(view, tab.title, #selector(C.showSidebarTab(_:)), key, [.command, .option], tag: tab.rawValue)
         }
+        add(view, SidebarController.Tab.results.title, #selector(C.showSidebarTab(_:)), tag: SidebarController.Tab.results.rawValue)
         add(view, "Toggle Sidebar", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .option])
         add(view, "Toggle Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control])
 

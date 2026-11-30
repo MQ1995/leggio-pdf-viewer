@@ -42,6 +42,7 @@ final class SearchEngine {
         cancel()
         let token = Token()
         self.token = token
+        let text = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
 
         func split(_ range: Range<Int>) -> [Range<Int>] {
             stride(from: range.lowerBound, to: range.upperBound, by: Self.chunkSize).map {
@@ -83,13 +84,22 @@ final class SearchEngine {
                 if let known = textLock.withLock({ texts[index] }) {
                     content = known
                 } else {
-                    content = page(index)?.string ?? ""
+                    // Line breaks become spaces, so phrases are found even when they wrap.
+                    // Positions must still match the page's, so the length can't change.
+                    let string = NSMutableString(string: page(index)?.string ?? "")
+                    for lineBreak in ["\r", "\n", "\u{2028}", "\u{2029}"] {
+                        string.replaceOccurrences(of: lineBreak, with: " ", options: .literal,
+                                                  range: NSRange(location: 0, length: string.length))
+                    }
+                    content = string as String
                     textLock.withLock { texts[index] = content }
                 }
                 for range in Self.ranges(of: text, in: content as NSString) {
                     guard let page = page(index), let selection = page.selection(for: range) else { continue }
                     let rects = selection.selectionsByLine().map { page.displayRect($0.bounds(for: page)) }
-                    if !rects.isEmpty { result.append(SearchHit(page: index, rects: rects)) }
+                    guard !rects.isEmpty else { continue }
+                    result.append(SearchHit(page: index, rects: rects, location: range.location,
+                                            snippet: SearchHit.Snippet(content as NSString, range: range)))
                 }
             }
         }

@@ -1,11 +1,5 @@
 import PDFKit
 
-/// Search match, already converted to top-left page coordinates.
-struct SearchHit {
-    let page: Int
-    let rects: [CGRect]
-}
-
 extension PDFPage {
     func displayRect(_ rect: CGRect) -> CGRect {
         let r = rect.applying(transform(for: .cropBox))
@@ -52,6 +46,11 @@ final class PageCanvas: NSView {
     private(set) var renderScale: CGFloat = 1
     var isZooming = false
     var onLink: ((PDFAnnotation) -> Void)?
+    /// Receives the text to find and where it's selected.
+    var onFind: ((String, SearchHit) -> Void)?
+    // Replaced by the tests, which must not touch the user's clipboard or browser.
+    var pasteboard = NSPasteboard.general
+    var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
     private let queue: RenderQueue
     private let tileCache = ImageCache(megabytes: 128)
@@ -208,7 +207,10 @@ final class PageCanvas: NSView {
         layers.tileContainer.frame = bounds
         for shape in [layers.hits, layers.currentHit, layers.selection] { shape.frame = bounds }
         layers.hits.fillColor = NSColor.systemYellow.withAlphaComponent(0.3).cgColor
-        layers.currentHit.fillColor = NSColor.systemOrange.withAlphaComponent(0.4).cgColor
+        // Mostly an outline, so the text stays easy to read.
+        layers.currentHit.fillColor = NSColor.systemOrange.withAlphaComponent(0.2).cgColor
+        layers.currentHit.strokeColor = NSColor.systemOrange.cgColor
+        layers.currentHit.lineWidth = 1.5
         layers.selection.fillColor = NSColor.systemBlue.withAlphaComponent(0.3).cgColor
         for child in [layers.preview, layers.tileContainer, layers.hits, layers.currentHit, layers.selection] {
             layers.root.addSublayer(child)
@@ -247,7 +249,7 @@ final class PageCanvas: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layers.hits.path = path((hitsByPage[page] ?? []).flatMap(\.rects))
-        layers.currentHit.path = currentHit?.page == page ? path(currentHit!.rects) : nil
+        layers.currentHit.path = currentHit?.page == page ? path(currentHit!.rects.map { $0.insetBy(dx: -1.5, dy: -1) }) : nil
         if let selection, selection.pages.contains(pdfPage) {
             layers.selection.path = path(selection.selectionsByLine()
                 .filter { $0.pages.contains(pdfPage) }
@@ -340,17 +342,142 @@ final class PageCanvas: NSView {
         (link(event) == nil ? NSCursor.iBeam : NSCursor.pointingHand).set()
     }
 
+    // MARK: Context menu
+
+    /// Something to do with the selected text. The Edit menu and the context menu share these,
+    /// so their shortcuts always match.
+    struct TextAction {
+        let title: String
+        let selector: Selector
+        let key: String
+        var modifiers: NSEvent.ModifierFlags = .command
+
+        func makeItem() -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: selector, keyEquivalent: key)
+            item.keyEquivalentModifierMask = modifiers
+            return item
+        }
+    }
+
+    static let copyActions = [
+        TextAction(title: "Copy", selector: #selector(copy(_:)), key: "c"),
+        TextAction(title: "Copy Without Line Breaks", selector: #selector(copyWithoutLineBreaks(_:)), key: "c",
+                   modifiers: [.command, .shift]),
+    ]
+
+    /// These only make sense for a word or a short phrase.
+    static let searchActions = [
+        // Control-Command-D is taken by macOS, which looks up the word under the pointer instead.
+        TextAction(title: "Look Up", selector: #selector(lookUp(_:)), key: "d", modifiers: [.command, .shift]),
+        TextAction(title: "Find in Document", selector: #selector(findInDocument(_:)), key: "e"),
+        TextAction(title: "Search with Google", selector: #selector(searchWeb(_:)), key: "l", modifiers: [.command, .shift]),
+    ]
+
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard selection?.string?.isEmpty == false else { return nil }
+        window?.makeFirstResponder(self)
+        selectWordForMenu(event)
+        guard hasSelectedText else { return nil }
         let menu = NSMenu()
-        menu.addItem(withTitle: "Copy", action: #selector(copy(_:)), keyEquivalent: "")
+        func add(_ actions: [TextAction]) {
+            for item in actions.map({ $0.makeItem() }) where isEnabled(item.action) {
+                item.target = self
+                if item.action == #selector(lookUp(_:)), let text = shortSelectedText {
+                    item.title += " “\(text.count > 30 ? text.prefix(29) + "…" : text)”"
+                }
+                menu.addItem(item)
+            }
+        }
+        add(Self.copyActions)
+        if selectedLength <= Self.searchLimit {
+            menu.addItem(.separator())
+            add(Self.searchActions)
+        }
         return menu
     }
 
+    /// Selects the word under the pointer, unless it's already part of the selection.
+    private func selectWordForMenu(_ event: NSEvent) {
+        guard let hit = hitTest(event), hit.inside else { return }
+        func contains(_ selection: PDFSelection?) -> Bool {
+            selection?.selectionsByLine().contains {
+                $0.pages.contains(hit.page) && $0.bounds(for: hit.page).insetBy(dx: -2, dy: -2).contains(hit.point)
+            } ?? false
+        }
+        guard !contains(selection), let word = hit.page.selectionForWord(at: hit.point), contains(word) else { return }
+        granularity = .word
+        anchor = (hit.page, hit.point)
+        select(word)
+    }
+
+    private var hasSelectedText: Bool {
+        selection?.string?.contains { !$0.isWhitespace } ?? false
+    }
+
+    private static let lookUpLimit = 60
+    private static let searchLimit = 200
+
+    /// Quick enough to check whenever a menu or shortcut is used, without rebuilding paragraphs.
+    private var selectedLength: Int {
+        selection?.string?.split(whereSeparator: \.isWhitespace).joined(separator: " ").count ?? 0
+    }
+
+    private func isEnabled(_ action: Selector?) -> Bool {
+        switch action {
+        case #selector(copy(_:)), #selector(copyWithoutLineBreaks(_:)): hasSelectedText
+        case #selector(lookUp(_:)): (1...Self.lookUpLimit).contains(selectedLength)
+        case #selector(findInDocument(_:)), #selector(searchWeb(_:)): (1...Self.searchLimit).contains(selectedLength)
+        default: true
+        }
+    }
+
+    /// The selection on one line. Nil if it's empty or too long to look up or search for.
+    private var shortSelectedText: String? {
+        guard let selection, (1...Self.searchLimit).contains(selectedLength) else { return nil }
+        let text = ParagraphText.text(of: selection).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return text.isEmpty ? nil : text
+    }
+
+    private func copy(text: String) {
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
     @objc func copy(_ sender: Any?) {
-        guard let text = selection?.string, !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        guard hasSelectedText, let text = selection?.string else { return }
+        copy(text: text)
+    }
+
+    @objc func copyWithoutLineBreaks(_ sender: Any?) {
+        guard hasSelectedText, let selection else { return }
+        copy(text: ParagraphText.text(of: selection))
+    }
+
+    @objc func lookUp(_ sender: Any?) {
+        guard isEnabled(#selector(lookUp(_:))), let text = shortSelectedText,
+              let line = selection?.selectionsByLine().first, let page = line.pages.first,
+              let frame = layout.frame(ofPage: document.index(for: page)) else { return }
+        let box = page.displayRect(line.bounds(for: page)).offsetBy(dx: frame.minX, dy: frame.minY)
+        scrollToVisible(box.insetBy(dx: -20, dy: -20)) // With the shortcut, it may be off screen.
+        let font = NSFont.systemFont(ofSize: max(box.height * 0.8, 1))
+        // The position is the start of the text's baseline.
+        showDefinition(for: NSAttributedString(string: text, attributes: [.font: font]),
+                       at: CGPoint(x: box.minX, y: box.maxY - box.height * 0.2))
+    }
+
+    @objc func findInDocument(_ sender: Any?) {
+        guard let text = shortSelectedText, let selection, let page = selection.pages.first else { return }
+        let rects = selection.selectionsByLine().filter { $0.pages.contains(page) }.map { page.displayRect($0.bounds(for: page)) }
+        onFind?(text, SearchHit(page: document.index(for: page), rects: rects))
+    }
+
+    /// The text only leaves the Mac when this is chosen.
+    @objc func searchWeb(_ sender: Any?) {
+        guard let text = shortSelectedText else { return }
+        var components = URLComponents(string: "https://www.google.com/search")!
+        components.queryItems = [URLQueryItem(name: "q", value: text)]
+        // URLComponents leaves "+" as it is, but in a search it means a space.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        if let url = components.url { openURL(url) }
     }
 
     /// Two-finger double tap: zoom to the page under the pointer.
@@ -362,6 +489,6 @@ final class PageCanvas: NSView {
 
 extension PageCanvas: NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        item.action == #selector(copy(_:)) ? selection?.string?.isEmpty == false : true
+        isEnabled(item.action)
     }
 }

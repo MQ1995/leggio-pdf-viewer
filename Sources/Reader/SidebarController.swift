@@ -1,15 +1,19 @@
 import AppKit
 
-/// Switches between the table of contents, thumbnails and bookmarks.
+/// Switches between the table of contents, thumbnails, bookmarks and, during a search, its results.
 final class SidebarController: NSViewController {
     enum Tab: Int, CaseIterable {
-        case outline, thumbnails, bookmarks
+        case outline, thumbnails, bookmarks, results
+
+        /// Always available, unlike the search results.
+        static let permanent: [Tab] = [.outline, .thumbnails, .bookmarks]
 
         var title: String {
             switch self {
             case .outline: "Table of Contents"
             case .thumbnails: "Thumbnails"
             case .bookmarks: "Bookmarks"
+            case .results: "Search Results"
             }
         }
 
@@ -18,6 +22,7 @@ final class SidebarController: NSViewController {
             case .outline: "list.bullet.indent"
             case .thumbnails: "square.grid.2x2"
             case .bookmarks: "bookmark"
+            case .results: "magnifyingglass"
             }
         }
     }
@@ -27,14 +32,18 @@ final class SidebarController: NSViewController {
     private(set) var outline: OutlineController
     private(set) var thumbnails: ThumbnailController
     let bookmarks = BookmarksController()
+    let results = SearchResultsController()
     let picker = NSSegmentedControl()
     private let container = NSView()
     private(set) var tab: Tab
+    private(set) var isSearching = false
+    private var tabBeforeSearch: Tab?
 
     init(outline: OutlineController, thumbnails: ThumbnailController) {
         self.outline = outline
         self.thumbnails = thumbnails
-        let saved = Tab(rawValue: UserDefaults.standard.integer(forKey: Self.defaultsKey)) ?? .outline
+        let last = Tab(rawValue: UserDefaults.standard.integer(forKey: Self.defaultsKey)) ?? .outline
+        let saved = Tab.permanent.contains(last) ? last : .outline
         // An empty table of contents would be a poor place to start.
         tab = saved == .outline && outline.items.isEmpty ? .thumbnails : saved
         super.init(nibName: nil, bundle: nil)
@@ -44,13 +53,9 @@ final class SidebarController: NSViewController {
 
     override func loadView() {
         view = NSView()
-        picker.segmentCount = Tab.allCases.count
         picker.trackingMode = .selectOne
         picker.segmentDistribution = .fillEqually
-        for tab in Tab.allCases {
-            picker.setImage(NSImage(systemSymbolName: tab.symbol, accessibilityDescription: tab.title), forSegment: tab.rawValue)
-            picker.setToolTip(tab.title, forSegment: tab.rawValue)
-        }
+        updatePicker()
         picker.setAccessibilityLabel("Sidebar")
         picker.target = self
         picker.action = #selector(picked)
@@ -67,8 +72,39 @@ final class SidebarController: NSViewController {
             container.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             container.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
-        for child in [outline, thumbnails, bookmarks] { addChild(child) }
+        for child in [outline, thumbnails, bookmarks, results] { addChild(child) }
         display()
+    }
+
+    private func updatePicker() {
+        let tabs = isSearching ? Tab.allCases : Tab.permanent
+        picker.segmentCount = tabs.count
+        for tab in tabs {
+            picker.setImage(NSImage(systemSymbolName: tab.symbol, accessibilityDescription: tab.title), forSegment: tab.rawValue)
+            picker.setToolTip(tab.title, forSegment: tab.rawValue)
+        }
+    }
+
+    /// Switches to the results. Choosing another tab during the search is fine, so this is
+    /// only done when a search begins, not when its text changes.
+    func beginSearch() {
+        guard !isSearching else { return }
+        isSearching = true
+        tabBeforeSearch = tab
+        if isViewLoaded { updatePicker() }
+        show(.results)
+    }
+
+    /// Goes back to the previous tab, unless another one was chosen in the meantime.
+    func endSearch() {
+        guard isSearching else { return }
+        isSearching = false
+        if tab == .results { show(tabBeforeSearch ?? .outline) }
+        tabBeforeSearch = nil
+        if isViewLoaded {
+            updatePicker()
+            picker.selectedSegment = tab.rawValue
+        }
     }
 
     /// Used when the document is reloaded. Bookmarks don't depend on its contents.
@@ -82,13 +118,16 @@ final class SidebarController: NSViewController {
         guard isViewLoaded else { return }
         addChild(outline)
         addChild(thumbnails)
-        if tab != .bookmarks { display() } // Leaves a bookmark that is being renamed alone.
+        // Leaves the other tabs alone: a bookmark may be being renamed.
+        if tab == .outline || tab == .thumbnails { display() }
     }
 
     @objc private func picked() { show(Tab(rawValue: picker.selectedSegment) ?? .outline) }
 
     func show(_ newTab: Tab) {
-        UserDefaults.standard.set(newTab.rawValue, forKey: Self.defaultsKey)
+        guard newTab != .results || isSearching else { return }
+        // The results are only there during a search, so they can't be where the app starts.
+        if newTab != .results { UserDefaults.standard.set(newTab.rawValue, forKey: Self.defaultsKey) }
         guard newTab != tab else { return }
         tab = newTab
         if isViewLoaded { display() }
@@ -102,6 +141,7 @@ final class SidebarController: NSViewController {
         case .outline: outline.view
         case .thumbnails: thumbnails.view
         case .bookmarks: bookmarks.view
+        case .results: results.view
         }
         child.translatesAutoresizingMaskIntoConstraints = true
         child.autoresizingMask = [.width, .height]
